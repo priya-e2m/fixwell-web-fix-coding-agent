@@ -79,6 +79,16 @@ class AuthApiTests(unittest.TestCase):
         self.assertFalse(guide.json()["hasRepository"])
         self.assertFalse(guide.json()["firstTicketCreated"])
         self.assertFalse(guide.json()["skipped"])
+        with patch.multiple(
+            "app.main", GITHUB_APP_ID="1234", GITHUB_APP_SLUG="fixwell-demo",
+            GITHUB_APP_CLIENT_ID="client-id", GITHUB_APP_CLIENT_SECRET="client-secret",
+            GITHUB_SETUP_URL="https://example.test/api/github/setup-callback",
+            GITHUB_CALLBACK_URL="https://example.test/api/github/callback",
+            FRONTEND_URL="https://example.test",
+        ), patch("app.main.github_private_key_configured", return_value=True):
+            connect = client.get("/api/github/connect")
+        self.assertEqual(connect.status_code, 200, connect.text)
+        self.assertIn("https://github.com/apps/fixwell-demo/installations/new?state=", connect.json()["url"])
         self.assertEqual(client.post("/api/tickets", json={
             "title": "Blocked without a connected repo", "description": "A fresh account cannot use a local demo repo.",
             "repository_id": 1,

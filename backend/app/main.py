@@ -529,9 +529,10 @@ def github_connect(user: User = Depends(require_user), db: Session = Depends(get
     preference.organization_pending = False
     preference.skipped = False
     db.add(OAuthState(state_hash=hash_text(state), user_id=user.id, expires_at=now_utc()+timedelta(minutes=15))); db.commit()
-    # Start with GitHub user authorization so a previously installed App can
-    # reconnect without sending the user to its already-installed settings page.
-    url = f"https://github.com/login/oauth/authorize?{urlencode({'client_id': GITHUB_APP_CLIENT_ID, 'state': state, 'redirect_uri': GITHUB_CALLBACK_URL})}"
+    # Open GitHub's App installation flow first so new users can choose the
+    # account and repository scope. The setup callback then performs OAuth to
+    # verify that this installation belongs to the signed-in Fixwell user.
+    url = f"https://github.com/apps/{GITHUB_APP_SLUG}/installations/new?{urlencode({'state': state})}"
     return {"url": url}
 
 
