@@ -171,7 +171,28 @@ def claim_next_job():
         db.add(run); db.flush(); result = run.id; db.commit(); return result
 
 
+def recover_interrupted_runs():
+    """Make runs left active by a worker restart visible and retryable."""
+    with SessionLocal() as db:
+        active_runs = db.scalars(select(Run).where(Run.status == "Running")).all()
+        if not active_runs:
+            return 0
+        recovered = 0
+        finished = now_utc()
+        for run in active_runs:
+            ticket = db.get(Ticket, run.ticket_id)
+            run.status = "Failed"
+            run.error = "The worker restarted before this run finished. Retry the ticket to start a fresh run."
+            run.finished_at = finished
+            if ticket and ticket.status == "Running":
+                ticket.status = "Failed"
+            recovered += 1
+        db.commit()
+        return recovered
+
+
 async def queue_worker():
+    recover_interrupted_runs()
     while True:
         try:
             run_id = claim_next_job()
