@@ -81,6 +81,18 @@ def provider_retry_after(headers) -> int | None:
     return None
 
 
+def retry_wait_label(seconds: int) -> str:
+    if seconds < 60:
+        return f"about {seconds} seconds"
+    minutes = (seconds + 59) // 60
+    if minutes < 60:
+        return f"about {minutes} minute{'s' if minutes != 1 else ''} ({seconds:,} seconds)"
+    hours, remaining_minutes = divmod(minutes, 60)
+    if remaining_minutes:
+        return f"about {hours} hour{'s' if hours != 1 else ''} {remaining_minutes} minute{'s' if remaining_minutes != 1 else ''} ({seconds:,} seconds)"
+    return f"about {hours} hour{'s' if hours != 1 else ''} ({seconds:,} seconds)"
+
+
 def ticket_and_run(run_id: int):
     with SessionLocal() as db:
         run = db.get(Run, run_id)
@@ -273,7 +285,7 @@ async def run_agent(run_id: int):
                     if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
                         retry_after = provider_retry_after(exc.response.headers)
                         if retry_after is not None:
-                            detail = f"OpenRouter rate limit reached. Try this ticket again in about {retry_after} seconds."
+                            detail = f"OpenRouter rate limit reached. Try this ticket again in {retry_wait_label(retry_after)}."
                         elif exc.response.headers.get("x-should-retry", "").lower() == "false":
                             detail = "OpenRouter rejected this request because it exceeds a configured capacity limit. Retrying unchanged will not help; shorten the ticket context or adjust the model limit."
                         else:

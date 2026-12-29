@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   ArrowLeft,
   ArrowRight,
@@ -140,6 +140,7 @@ export function App() {
   const [apiConnected, setApiConnected] = useState(false)
   const [apiError, setApiError] = useState('')
   const [runningTicket, setRunningTicket] = useState(false)
+  const pendingRunStarts = useRef<Map<string, number>>(new Map())
   const [selectedId, setSelectedId] = useState<string>('')
   const [statusFilter, setStatusFilter] = useState<'All' | Status>('All')
   const [workspaceSection, setWorkspaceSection] = useState<WorkspaceSection>('overview')
@@ -205,7 +206,18 @@ export function App() {
         const repoList = await apiCall<Repository[]>('/repositories')
         const status = await apiCall<ServiceStatus>('/status')
         if (active) {
-          setTickets(latest)
+          const now = Date.now()
+          const visibleTickets = latest.map((ticket) => {
+            const startedAt = pendingRunStarts.current.get(ticket.id)
+            if (startedAt === undefined) return ticket
+            if (ticket.status === 'Queued' && now - startedAt < 10000) {
+              const hasPendingStep = ticket.steps.some((step) => step.label === 'queue' && step.status === 'running')
+              return { ...ticket, status: 'Running' as const, steps: hasPendingStep ? ticket.steps : [...ticket.steps, { label: 'queue', detail: 'Retry accepted. Starting the agent…', duration: 'now', status: 'running' as const }] }
+            }
+            pendingRunStarts.current.delete(ticket.id)
+            return ticket
+          })
+          setTickets(visibleTickets)
           setRepositories(repoList)
           setServiceStatus(status)
           setApiConnected(true)
@@ -423,11 +435,19 @@ export function App() {
 
   const handleRunTicket = async () => {
     if (!selected) return
+    const previous = selected
+    pendingRunStarts.current.set(selected.id, Date.now())
+    setTickets((items) => items.map((ticket) => ticket.id === selected.id
+      ? { ...ticket, status: 'Running', time: 'Just now', steps: [...ticket.steps, { label: 'queue', detail: 'Retry submitted. Waiting for the agent worker…', duration: 'now', status: 'running' }] }
+      : ticket))
+    setApiError('')
     setRunningTicket(true)
     try {
       await apiCall(`/tickets/${encodeURIComponent(selected.id)}/run`, { method: 'POST' })
       setApiError('')
     } catch (error) {
+      pendingRunStarts.current.delete(selected.id)
+      setTickets((items) => items.map((ticket) => ticket.id === previous.id ? previous : ticket))
       setApiError(error instanceof Error ? error.message : 'Could not start the run.')
     } finally {
       setRunningTicket(false)
