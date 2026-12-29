@@ -39,3 +39,9 @@ class RepositoryUpdate(BaseModel):
 
 class RepositoryAdd(BaseModel):
     github_url: str = Field(min_length=1, max_length=1000)
+
+
+class AgentPreferencesUpdate(BaseModel):
+    max_fix_attempts: int = Field(ge=1, le=3)
+    requests_per_minute: int = Field(ge=40, le=300)
+    session_days: int = Field(ge=1, le=30)

@@ -2,8 +2,11 @@ import asyncio
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
+import time
+from threading import Lock
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
 
@@ -11,20 +14,48 @@ import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from sqlalchemy import func, inspect, or_, select, text
 from sqlalchemy.orm import Session
+import jwt
 
 from .agent import process_queue_job
 from .config import (COOKIE_SAMESITE, COOKIE_SECURE, FRONTEND_URL, GITHUB_CALLBACK_URL, GITHUB_SETUP_URL, GITHUB_APP_CLIENT_ID,
                      GITHUB_APP_CLIENT_SECRET, GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY, GITHUB_APP_SLUG, LLM_API_KEY, LLM_MODEL,
-                     SESSION_DAYS, SANDBOX_PROVIDER, RUN_WORKER)
+                     SESSION_DAYS, SANDBOX_PROVIDER, RUN_WORKER, JWT_SECRET, JWT_ISSUER,
+                     AUTH_RATE_LIMIT_PER_MINUTE)
 from .db import Base, SessionLocal, engine
 from .models import (GithubInstallation, OAuthState, PullRequest, QueueJob, Repository, Run,
-                     Step, Ticket, User, UserSession, now_utc)
+                     Step, Ticket, User, UserPreferences, UserSession, now_utc)
 from .schemas import (LoginCreate, PasswordChange, ProfileUpdate, ReplyCreate,
-                      RepositoryAdd, RepositoryUpdate, SignupCreate, TicketCreate)
+                      RepositoryAdd, RepositoryUpdate, SignupCreate, TicketCreate,
+                      AgentPreferencesUpdate)
 
 app = FastAPI(title="Fixwell API", version="0.2.0")
 worker_task = None
 COOKIE_NAME = "fixwell_session"
+_rate_lock = Lock()
+_rate_buckets: dict[str, tuple[float, int]] = {}
+
+
+def consume_rate_limit(key: str, limit: int):
+    now = time.monotonic()
+    with _rate_lock:
+        start, count = _rate_buckets.get(key, (now, 0))
+        if now - start >= 60:
+            start, count = now, 0
+        if count >= limit:
+            raise HTTPException(status_code=429, detail="Rate limit reached. Wait a minute and try again.", headers={"Retry-After": "60"})
+        _rate_buckets[key] = (start, count + 1)
+        if len(_rate_buckets) > 5000:
+            for bucket, (bucket_start, _) in list(_rate_buckets.items()):
+                if now - bucket_start >= 60:
+                    _rate_buckets.pop(bucket, None)
+
+
+def client_key(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "").strip()
+    if forwarded:
+        # Render/Railway append the peer address at the end of the proxy chain.
+        return forwarded.rsplit(",", 1)[-1].strip()
+    return request.client.host if request.client else "unknown"
 
 SEED = [
     ("Update footer copyright year", "Change the footer copyright year from 2024 to 2026.", "northstar / marketing-site"),
@@ -89,17 +120,31 @@ def require_user(request: Request, db: Session = Depends(get_db)) -> User:
     raw = request.cookies.get(COOKIE_NAME)
     if not raw:
         raise HTTPException(status_code=401, detail="Sign in to continue.")
-    session = db.scalar(select(UserSession).where(UserSession.token_hash == hash_text(raw), UserSession.expires_at > now_utc()))
+    try:
+        claims = jwt.decode(raw, JWT_SECRET, algorithms=["HS256"], issuer=JWT_ISSUER, options={"require": ["sub", "jti", "exp", "iss"]})
+        user_id = int(claims["sub"])
+        session_hash = hash_text(str(claims["jti"]))
+    except (jwt.PyJWTError, TypeError, ValueError, KeyError):
+        raise HTTPException(status_code=401, detail="Your session expired. Sign in again.")
+    session = db.scalar(select(UserSession).where(UserSession.token_hash == session_hash, UserSession.user_id == user_id, UserSession.expires_at > now_utc()))
     user = db.get(User, session.user_id) if session else None
     if not user:
         raise HTTPException(status_code=401, detail="Your session expired. Sign in again.")
+    preference = db.get(UserPreferences, user.id)
+    consume_rate_limit(f"user:{user.id}", preference.requests_per_minute if preference else 60)
     return user
 
 
 def set_session(response: Response, db: Session, user: User):
-    raw = secrets.token_urlsafe(48)
-    db.add(UserSession(user_id=user.id, token_hash=hash_text(raw), expires_at=now_utc() + timedelta(days=SESSION_DAYS)))
-    response.set_cookie(COOKIE_NAME, raw, max_age=SESSION_DAYS * 86400, httponly=True,
+    if not JWT_SECRET:
+        raise HTTPException(status_code=503, detail="Set JWT_SECRET on the API service before signing in.")
+    preference = db.get(UserPreferences, user.id)
+    session_days = preference.session_days if preference else SESSION_DAYS
+    expires = now_utc() + timedelta(days=session_days)
+    jti = secrets.token_urlsafe(32)
+    raw = jwt.encode({"sub": str(user.id), "jti": jti, "iat": now_utc(), "exp": expires, "iss": JWT_ISSUER}, JWT_SECRET, algorithm="HS256")
+    db.add(UserSession(user_id=user.id, token_hash=hash_text(jti), expires_at=expires))
+    response.set_cookie(COOKIE_NAME, raw, max_age=session_days * 86400, httponly=True,
                         secure=COOKIE_SECURE, samesite=COOKIE_SAMESITE, path="/")
 
 
@@ -256,11 +301,13 @@ def health(): return {"ok": True, "model": LLM_MODEL, "model_configured": bool(L
 def api_status(user: User = Depends(require_user)):
     return {"model": LLM_MODEL, "modelConfigured": bool(LLM_API_KEY),
             "githubConfigured": bool(GITHUB_APP_ID and GITHUB_APP_SLUG and GITHUB_APP_CLIENT_ID and GITHUB_APP_CLIENT_SECRET and github_private_key_configured() and GITHUB_SETUP_URL and GITHUB_CALLBACK_URL),
-            "sandboxProvider": SANDBOX_PROVIDER}
+            "sandboxProvider": SANDBOX_PROVIDER, "authMode": "jwt+database-session",
+            "jwtConfigured": bool(JWT_SECRET)}
 
 
 @app.post("/api/auth/signup", status_code=201)
-def signup(payload: SignupCreate, response: Response, db: Session = Depends(get_db)):
+def signup(payload: SignupCreate, request: Request, response: Response, db: Session = Depends(get_db)):
+    consume_rate_limit(f"auth:{client_key(request)}", AUTH_RATE_LIMIT_PER_MINUTE)
     email = payload.email.strip().lower()
     if db.scalar(select(User).where(func.lower(User.email) == email)): raise HTTPException(status_code=409, detail="An account with this email already exists.")
     user = User(name=payload.name.strip(), email=email, password_hash=hash_password(payload.password)); db.add(user); db.flush()
@@ -273,7 +320,8 @@ def signup(payload: SignupCreate, response: Response, db: Session = Depends(get_
 
 
 @app.post("/api/auth/login")
-def login(payload: LoginCreate, response: Response, db: Session = Depends(get_db)):
+def login(payload: LoginCreate, request: Request, response: Response, db: Session = Depends(get_db)):
+    consume_rate_limit(f"auth:{client_key(request)}", AUTH_RATE_LIMIT_PER_MINUTE)
     user = db.scalar(select(User).where(func.lower(User.email) == payload.email.strip().lower()))
     if not user or not verify_password(payload.password, user.password_hash): raise HTTPException(status_code=401, detail="Email or password is incorrect.")
     set_session(response, db, user); db.commit()
@@ -284,7 +332,13 @@ def login(payload: LoginCreate, response: Response, db: Session = Depends(get_db
 @app.post("/api/auth/logout")
 def logout(request: Request, response: Response, db: Session = Depends(get_db)):
     raw = request.cookies.get(COOKIE_NAME)
-    if raw: db.query(UserSession).filter(UserSession.token_hash == hash_text(raw)).delete(); db.commit()
+    if raw:
+        try:
+            claims = jwt.decode(raw, JWT_SECRET, algorithms=["HS256"], issuer=JWT_ISSUER, options={"require": ["jti"]})
+            db.query(UserSession).filter(UserSession.token_hash == hash_text(str(claims["jti"]))).delete()
+            db.commit()
+        except jwt.PyJWTError:
+            pass
     response.delete_cookie(COOKIE_NAME, path="/", httponly=True, secure=COOKIE_SECURE, samesite=COOKIE_SAMESITE)
     return {"ok": True}
 
@@ -292,6 +346,35 @@ def logout(request: Request, response: Response, db: Session = Depends(get_db)):
 @app.get("/api/auth/me")
 def me(user: User = Depends(require_user), db: Session = Depends(get_db)):
     return user_json(user, db.scalar(select(GithubInstallation).where(GithubInstallation.user_id == user.id)))
+
+
+def user_preferences_json(db: Session, user: User):
+    preference = db.get(UserPreferences, user.id)
+    if not preference:
+        preference = UserPreferences(user_id=user.id, max_fix_attempts=3, requests_per_minute=60)
+        db.add(preference); db.commit(); db.refresh(preference)
+    return {"maxFixAttempts": preference.max_fix_attempts,
+            "requestsPerMinute": preference.requests_per_minute,
+            "authMode": "JWT in an httpOnly cookie, backed by revocable per-user database sessions",
+            "sessionDays": preference.session_days}
+
+
+@app.get("/api/agent-rules")
+def get_agent_rules(user: User = Depends(require_user), db: Session = Depends(get_db)):
+    return user_preferences_json(db, user)
+
+
+@app.patch("/api/agent-rules")
+def update_agent_rules(payload: AgentPreferencesUpdate, user: User = Depends(require_user), db: Session = Depends(get_db)):
+    preference = db.get(UserPreferences, user.id)
+    if not preference:
+        preference = UserPreferences(user_id=user.id)
+        db.add(preference)
+    preference.max_fix_attempts = payload.max_fix_attempts
+    preference.requests_per_minute = payload.requests_per_minute
+    preference.session_days = payload.session_days
+    db.commit()
+    return user_preferences_json(db, user)
 
 
 @app.patch("/api/profile")

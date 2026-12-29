@@ -27,6 +27,11 @@ GITHUB_SETUP_URL = os.getenv("GITHUB_SETUP_URL", "")
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true"
 COOKIE_SAMESITE = os.getenv("COOKIE_SAMESITE", "lax")
 SESSION_DAYS = int(os.getenv("SESSION_DAYS", "14"))
+JWT_SECRET = os.getenv("JWT_SECRET", "")
+if not JWT_SECRET and not COOKIE_SECURE:
+    JWT_SECRET = "local-development-only-change-this-secret"
+JWT_ISSUER = os.getenv("JWT_ISSUER", "fixwell")
+AUTH_RATE_LIMIT_PER_MINUTE = int(os.getenv("AUTH_RATE_LIMIT_PER_MINUTE", "12"))
 SANDBOX_PROVIDER = os.getenv("SANDBOX_PROVIDER", "docker")
 RAILWAY_TOKEN = os.getenv("RAILWAY_TOKEN", "")
 VERCEL_TOKEN = os.getenv("VERCEL_TOKEN", "")

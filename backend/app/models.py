@@ -117,6 +117,15 @@ class UserSession(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
 
 
+class UserPreferences(Base):
+    __tablename__ = "user_preferences"
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    max_fix_attempts: Mapped[int] = mapped_column(Integer, default=3)
+    requests_per_minute: Mapped[int] = mapped_column(Integer, default=60)
+    session_days: Mapped[int] = mapped_column(Integer, default=14)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, onupdate=now_utc)
+
+
 class GithubInstallation(Base):
     __tablename__ = "github_installations"
     id: Mapped[int] = mapped_column(primary_key=True)

@@ -78,6 +78,7 @@ type Repository = {
 
 type Account = { id: number; name: string; email: string; githubConnected: boolean; githubAccount?: string | null }
 type ServiceStatus = { model: string; modelConfigured: boolean; githubConfigured: boolean; sandboxProvider: string }
+type AgentRules = { maxFixAttempts: number; requestsPerMinute: number; authMode: string; sessionDays: number }
 
 async function apiCall<T>(path: string, init?: RequestInit): Promise<T> {
   const base = import.meta.env.VITE_API_BASE_URL || '/api'
@@ -145,6 +146,9 @@ export function App() {
   const [repoAccessUrl, setRepoAccessUrl] = useState('')
   const [addingRepository, setAddingRepository] = useState(false)
   const [refreshingRepos, setRefreshingRepos] = useState(false)
+  const [agentRules, setAgentRules] = useState<AgentRules>({ maxFixAttempts: 3, requestsPerMinute: 60, authMode: 'JWT in an httpOnly cookie, backed by revocable per-user database sessions', sessionDays: 14 })
+  const [rulesMessage, setRulesMessage] = useState('')
+  const [savingRules, setSavingRules] = useState(false)
 
   const selected = tickets.find((t) => t.id === selectedId) ?? tickets[0] ?? EMPTY_TICKET
   const ticketRepositories = repositories.filter((repository) => !repository.localDemo && repository.isAvailable !== false)
@@ -197,9 +201,15 @@ export function App() {
       }
     }
     void refresh()
-    const interval = window.setInterval(() => void refresh(), 1000)
+    const interval = window.setInterval(() => void refresh(), 5000)
     return () => { active = false; window.clearInterval(interval) }
   }, [account?.id, selectedId])
+
+  useEffect(() => {
+    if (!account || page !== 'settings') return
+    setRulesMessage('')
+    apiCall<AgentRules>('/agent-rules').then(setAgentRules).catch((error) => setRulesMessage(error instanceof Error ? error.message : 'Could not load agent rules.'))
+  }, [account?.id, page])
 
   const navigate = (next: Page) => {
     if (!account && !['landing', 'auth'].includes(next)) { setAuthMode('signin'); setPage('auth'); return }
@@ -315,6 +325,21 @@ export function App() {
       const updated = await apiCall<Repository>(`/repositories/${repository.id}`, { method: 'PATCH', body: JSON.stringify({ default_branch: draft.branch, build_command: draft.build, test_command: draft.test }) })
       setRepositories((items) => items.map((item) => item.id === updated.id ? updated : item)); setProfileMessage(`${updated.name} settings saved.`)
     } catch (error) { setProfileMessage(error instanceof Error ? error.message : 'Could not update repository.') }
+  }
+
+  const saveAgentRules = async (event: React.FormEvent) => {
+    event.preventDefault()
+    setSavingRules(true)
+    setRulesMessage('')
+    try {
+      const saved = await apiCall<AgentRules>('/agent-rules', { method: 'PATCH', body: JSON.stringify({ max_fix_attempts: agentRules.maxFixAttempts, requests_per_minute: agentRules.requestsPerMinute, session_days: agentRules.sessionDays }) })
+      setAgentRules(saved)
+      setRulesMessage('Rules saved. New ticket runs use these settings.')
+    } catch (error) {
+      setRulesMessage(error instanceof Error ? error.message : 'Could not save agent rules.')
+    } finally {
+      setSavingRules(false)
+    }
   }
 
   const disconnectGithub = async () => {
@@ -717,7 +742,7 @@ export function App() {
 
         {/* Workspace Navigation */}
         <aside className={`absolute inset-y-0 left-0 z-40 flex h-full min-h-0 w-[268px] flex-col overflow-y-auto overscroll-contain border-r border-[#e5e8e9] bg-[#f7f8f8] px-4 py-5 [scrollbar-width:thin] transition-transform duration-200 md:static md:h-full md:overflow-y-auto ${sidebarOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'}`}>
-            <button type="button" onClick={() => openWorkspaceSection('overview', 'All')} aria-label="Go to Fixwell home" className="mb-6 flex items-center gap-3 rounded-xl border-0 bg-transparent px-2 py-1 text-left cursor-pointer hover:bg-white/70 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#171a1c]">
+            <button type="button" onClick={() => navigate('landing')} aria-label="Go to Fixwell landing page" className="mb-6 flex items-center gap-3 rounded-xl border-0 bg-transparent px-2 py-1 text-left cursor-pointer hover:bg-white/70 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#171a1c]">
             <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-[#171a1c] text-white"><PanelsTopLeft size={17} /></span>
             <span className="min-w-0"><span className="block text-sm font-semibold tracking-[-0.02em] text-[#202629]">fixwell<span className="text-[#171a1c]">.</span></span><span className="mt-0.5 block text-[10px] text-[#8b9295]">Fixes, ready for review</span></span>
           </button>
@@ -1035,25 +1060,23 @@ export function App() {
           )}
           {/* Agent Rules */}
           {page === 'settings' && (
-            <div className="max-w-2xl w-full mx-auto px-5 sm:px-8 py-8">
-              <h1 className="nv-serif text-3xl text-[#171a1c] mb-4">
-                Agent <span className="nv-serif-italic">rules.</span>
-              </h1>
-              <div className="rounded-2xl border border-[#e5e8e9] p-5 space-y-3 text-xs text-[#687175]">
-                <p>
-                  <strong className="text-[#171a1c]">Allowed tools:</strong>{' '}
-                  <code>search</code>, <code>read_file</code>, <code>edit_file</code>,{' '}
-                  <code>run_build</code>, <code>run_tests</code>, <code>ask_question</code>,{' '}
-                  <code>finish</code>.
-                </p>
-                <p>
-                  <strong className="text-[#171a1c]">Protected paths:</strong> Tests,{' '}
-                  <code>package.json</code>, and <code>.github/</code> are read-only.
-                </p>
-                <p>
-                  <strong className="text-[#171a1c]">Execution:</strong> Fresh, secret-free Docker
-                  container per ticket, maximum 3 fix attempts, and no PR if build or tests fail.
-                </p>
+            <div className="w-full max-w-[980px] mx-auto px-4 sm:px-8 py-7 sm:py-10">
+              <button type="button" onClick={() => navigate('board')} className="mb-6 inline-flex items-center gap-2 border-0 bg-transparent p-0 text-xs font-medium text-[#727c80] hover:text-[#171a1c] cursor-pointer"><ArrowLeft size={14} /> Back to overview</button>
+              <div className="mb-7"><div className="mb-2 text-[10px] font-semibold uppercase tracking-[.14em] text-[#8b9295]">Workspace settings</div><h1 className="nv-serif text-3xl text-[#171a1c]">Agent <span className="nv-serif-italic">rules.</span></h1><p className="mt-2 text-sm text-[#687175]">Tune safe behavior for your account. Updates apply to new runs.</p></div>
+              {rulesMessage && <div role="status" className="mb-5 rounded-xl border border-[#dfe3e5] bg-[#f1f2f3] px-4 py-3 text-xs text-[#42494d]">{rulesMessage}</div>}
+              <div className="grid gap-5 lg:grid-cols-[minmax(0,1.15fr)_minmax(260px,.85fr)]">
+                <form onSubmit={saveAgentRules} className="rounded-2xl border border-[#dfe3e5] bg-white p-5 sm:p-6 shadow-[0_4px_18px_rgba(30,38,42,.04)]">
+                  <h2 className="text-sm font-semibold text-[#202629]">Run behavior</h2>
+                  <label className="mt-5 block text-xs font-semibold text-[#42494d]">Maximum fix attempts <span className="font-normal text-[#8b9295]">(1–3)</span><select value={agentRules.maxFixAttempts} onChange={(event) => setAgentRules({ ...agentRules, maxFixAttempts: Number(event.target.value) })} className="mt-2 h-11 w-full rounded-xl border border-[#dfe3e5] bg-[#f7f8f8] px-3.5 text-sm text-[#252b2e] outline-none focus:border-[#171a1c]"><option value={1}>1 attempt</option><option value={2}>2 attempts</option><option value={3}>3 attempts</option></select></label>
+                  <label className="mt-4 block text-xs font-semibold text-[#42494d]">Signed-in account request limit <span className="font-normal text-[#8b9295]">(40–300 per minute)</span><input type="number" min={40} max={300} value={agentRules.requestsPerMinute} onChange={(event) => setAgentRules({ ...agentRules, requestsPerMinute: Number(event.target.value) })} className="mt-2 h-11 w-full rounded-xl border border-[#dfe3e5] bg-[#f7f8f8] px-3.5 text-sm text-[#252b2e] outline-none focus:border-[#171a1c]" /></label>
+                  <label className="mt-4 block text-xs font-semibold text-[#42494d]">Session lifetime for future logins <span className="font-normal text-[#8b9295]">(1–30 days)</span><input type="number" min={1} max={30} value={agentRules.sessionDays} onChange={(event) => setAgentRules({ ...agentRules, sessionDays: Number(event.target.value) })} className="mt-2 h-11 w-full rounded-xl border border-[#dfe3e5] bg-[#f7f8f8] px-3.5 text-sm text-[#252b2e] outline-none focus:border-[#171a1c]" /></label>
+                  <div className="mt-4 rounded-xl border border-[#e5e8e9] bg-[#f7f8f8] p-4 text-xs leading-relaxed text-[#687175]"><strong className="text-[#252b2e]">Locked safety rules</strong><ul className="mt-2 list-disc space-y-1 pl-5"><li>Read a file before editing; never edit tests, package files, or <code>.github/</code>.</li><li>Use only the seven listed tools; no general shell access.</li><li>Build and tests must pass before a pull request is opened.</li><li>Changes go to a new branch; never merge or push to the default branch.</li></ul></div>
+                  <button type="submit" disabled={savingRules} className="mt-5 inline-flex h-10 items-center justify-center gap-2 rounded-xl bg-[#171a1c] px-4 text-xs font-semibold text-white border-0 cursor-pointer hover:bg-[#303438] disabled:opacity-60">{savingRules ? 'Saving…' : 'Save and apply rules'} <ArrowRight size={13} /></button>
+                </form>
+                <div className="space-y-5">
+                  <section className="rounded-2xl border border-[#dfe3e5] bg-white p-5 sm:p-6"><h2 className="text-sm font-semibold text-[#202629]">Account security</h2><p className="mt-1 text-xs leading-relaxed text-[#687175]">JWT is stored in an httpOnly cookie and checked against a revocable database session tied to your account.</p><div className="mt-4 rounded-xl bg-[#f7f8f8] px-3.5 py-3"><div className="text-[10px] font-semibold uppercase tracking-wide text-[#8b9295]">Per-user session</div><div className="mt-1 text-xs text-[#252b2e]">{agentRules.sessionDays} days for future logins · {agentRules.requestsPerMinute} requests per minute</div></div><p className="mt-3 text-[10px] leading-relaxed text-[#8b9295]">Requests are counted per signed-in user. Sign-up and login attempts have a separate IP limit. The current session keeps its original expiry; the selected duration applies next time you sign in.</p></section>
+                  <section className="rounded-2xl border border-[#dfe3e5] bg-[#f1f2f3] p-5"><h2 className="text-xs font-semibold text-[#252b2e]">Agent tool allowlist</h2><p className="mt-2 text-[11px] leading-relaxed text-[#687175]"><code>search</code> · <code>read_file</code> · <code>edit_file</code> · <code>run_build</code> · <code>run_tests</code> · <code>ask_question</code> · <code>finish</code></p></section>
+                </div>
               </div>
             </div>
           )}

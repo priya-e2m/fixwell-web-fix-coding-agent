@@ -13,6 +13,8 @@ Local Website Fix Coding Agent proof of concept. The React app uses same-origin 
 
 PostgreSQL migrations and seed data are applied at API startup. The first account adopts the two local demo repos and ten sample tickets. Later accounts start with their own empty workspace. User and repository ownership are checked in FastAPI on every private endpoint.
 
+Authentication uses a signed JWT in an `httpOnly` cookie plus a revocable database session tied to the user ID. Set a persistent `JWT_SECRET` for deployments (for PowerShell, generate one with `python -c "import secrets; print(secrets.token_urlsafe(48))"`). If `COOKIE_SECURE=true`, the API requires this secret before issuing a login cookie. The Agent rules page lets each account set its fix-attempt cap (1–3), authenticated requests per minute (40–300), and session duration for future logins (1–30 days). Sign-up and login requests have a separate `AUTH_RATE_LIMIT_PER_MINUTE` cap per client address. The current in-memory rate counter is per API process, so use one API instance or move counters to shared storage before scaling horizontally.
+
 ## Create the GitHub App for localhost
 
 In GitHub, open **Settings → Developer settings → GitHub Apps → New GitHub App**. Use these values:
@@ -51,7 +53,7 @@ After generating service domains, set these variables:
 
 | Service | Variables |
 | --- | --- |
-| API | `DATABASE_URL=${{Postgres.DATABASE_URL}}`, `RUN_WORKER=false`, `FRONTEND_URL=https://<frontend-domain>`, `COOKIE_SECURE=true`, `COOKIE_SAMESITE=lax`, `SESSION_DAYS=14`, `SANDBOX_PROVIDER=railway`, `LLM_API_KEY`, `LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai`, `LLM_MODEL=gemini-2.5-flash`, `LLM_INPUT_PER_MILLION`, `LLM_OUTPUT_PER_MILLION`, `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_SETUP_URL=https://<frontend-domain>/api/github/setup-callback`, `GITHUB_CALLBACK_URL=https://<frontend-domain>/api/github/callback` |
+| API | `DATABASE_URL=${{Postgres.DATABASE_URL}}`, `RUN_WORKER=false`, `FRONTEND_URL=https://<frontend-domain>`, `COOKIE_SECURE=true`, `COOKIE_SAMESITE=lax`, `SESSION_DAYS=14`, `JWT_SECRET=<generated persistent secret>`, `JWT_ISSUER=fixwell`, `AUTH_RATE_LIMIT_PER_MINUTE=12`, `SANDBOX_PROVIDER=railway`, `LLM_API_KEY`, `LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai`, `LLM_MODEL=gemini-2.5-flash`, `LLM_INPUT_PER_MILLION`, `LLM_OUTPUT_PER_MILLION`, `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_SETUP_URL=https://<frontend-domain>/api/github/setup-callback`, `GITHUB_CALLBACK_URL=https://<frontend-domain>/api/github/callback` |
 | Worker | Same `DATABASE_URL`, `LLM_*`, `GITHUB_APP_*`, and `SANDBOX_PROVIDER=railway` values as API; set a project `RAILWAY_TOKEN` scoped to this Railway environment. |
 | Frontend | `API_ORIGIN=https://${{API.RAILWAY_PUBLIC_DOMAIN}}` |
 
