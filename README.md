@@ -1,0 +1,72 @@
+# Fixwell
+
+Local Website Fix Coding Agent proof of concept. The React app uses same-origin `/api` calls, FastAPI owns account and ticket data, PostgreSQL stores records and queue jobs, and each agent ticket receives a fresh isolated runner. A PR is created only after the build and tests pass; the agent has no merge or main-branch push operation.
+
+## Start locally
+
+1. Install Docker Desktop and make sure its Linux engine is running.
+2. Copy `.env.example` to `.env`.
+3. Set `LLM_API_KEY` to a Gemini API key. Runs use Gemini's OpenAI-compatible endpoint configured by `LLM_BASE_URL` and `LLM_MODEL`.
+4. For GitHub, create/configure the GitHub App below and fill in its values in `.env`. The app can start without GitHub configured; local demo repos and tickets are still available.
+5. Start the stack with `docker compose up --build`.
+6. Open `http://localhost:5173`, sign up, and use the seeded demo repositories and tickets.
+
+PostgreSQL migrations and seed data are applied at API startup. The first account adopts the two local demo repos and ten sample tickets. Later accounts start with their own empty workspace. User and repository ownership are checked in FastAPI on every private endpoint.
+
+## Create the GitHub App for localhost
+
+In GitHub, open **Settings → Developer settings → GitHub Apps → New GitHub App**. Use these values:
+
+| GitHub App field | Local value |
+| --- | --- |
+| Homepage URL | `http://localhost:5173` |
+| Setup URL | `http://localhost:5173/api/github/setup-callback` |
+| Callback URL / User authorization callback URL | `http://localhost:5173/api/github/callback` |
+| Webhook | Disable it for this local POC |
+| Repository permissions | **Contents: Read and write**, **Pull requests: Read and write**, **Metadata: Read-only** |
+| Where can this GitHub App be installed? | Any account, or only your account for a private demo |
+
+Leave **Request user authorization (OAuth) during installation** unchecked. This code uses the Setup URL first, then starts its own OAuth authorization request so the callback can verify that the selected installation belongs to the GitHub user who authorized it. Save the app, generate a private key, and install it for the repositories you want to allow. Copy the App ID, client ID, client secret, private key, and URL slug to `GITHUB_APP_ID`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_PRIVATE_KEY`, and `GITHUB_APP_SLUG` in `.env`. Set `GITHUB_SETUP_URL` and `GITHUB_CALLBACK_URL` to the exact local URLs in the table above, and set `FRONTEND_URL=http://localhost:5173`. For the private key, keep its PEM lines; literal `\\n` sequences are also expanded by the backend. Do not commit `.env`.
+
+`GITHUB_APP_PRIVATE_KEY` must be the complete downloaded `.pem` file contents, not its path, client secret, or App ID. In a Windows `.env`, use one quoted line with literal `\n` between the original PEM lines, for example: `GITHUB_APP_PRIVATE_KEY="-----BEGIN RSA PRIVATE KEY-----\n<all key body lines>\n-----END RSA PRIVATE KEY-----"`.
+
+The local frontend proxies the two callback URLs to FastAPI. The connect flow first records a short-lived state, sends the user to the App installation picker, then checks the installation against the signed-in GitHub user's `/user/installations` response. Only that installation's allowed repositories are stored for the Fixwell user. **Refresh repos** re-reads the complete installation repository list, including each repository's actual default branch; repositories removed from the installation are removed from ticket selection. **Manage access** opens the GitHub installation settings. Runs mint a short-lived token scoped to the selected repository. FastAPI uses that token to clone the repo and open a PR; only source files are copied into the fresh network-disabled runner. The token is not sent to the browser or runner container. Demo repositories stay available and are labelled **Local demo**.
+
+## Agent and sandbox rules
+
+Only `search`, `read_file`, `edit_file`, `run_build`, `run_tests`, `ask_question`, and `finish` are exposed. The backend checks read-before-edit and blocks tests, package files, lockfiles, and `.github/`. Build and test commands use a package-manager allowlist. Each local run uses a new network-disabled Docker container with no application secrets. The runner is behind a Python interface; `SANDBOX_PROVIDER=railway` selects the optional Railway Sandbox adapter.
+
+`LLM_API_KEY`, `LLM_BASE_URL`, and `LLM_MODEL` configure the Gemini-compatible OpenAI chat-completions endpoint. Token usage and estimated cost are recorded on each run step. Without the key, the run is recorded as failed with an actionable log entry. `GITHUB_APP_*` values are only read by the API process.
+
+## Deploy to Railway
+
+Railway uses four services in one project environment:
+
+1. **Postgres**: create Railway's PostgreSQL service.
+2. **API**: deploy the repository root with `railway.json`; it uses `backend/Dockerfile`, runs `python -m app.migrate` before each deployment, and serves FastAPI on Railway's `PORT`.
+3. **Worker**: deploy the same repository root, set its Railway config file to `/railway.worker.json`, and use the same `backend/Dockerfile`. It runs `python -m app.worker` and processes the PostgreSQL queue. Set `RUN_WORKER=false` on the API so only the worker claims jobs.
+4. **Frontend**: deploy the repository root with config file `/railway.frontend.json`; it uses `frontend.Dockerfile`. Generate a Railway public domain for the frontend. Its Node server serves the Vite build and proxies same-origin `/api/*` requests to `API_ORIGIN`.
+
+After generating service domains, set these variables:
+
+| Service | Variables |
+| --- | --- |
+| API | `DATABASE_URL=${{Postgres.DATABASE_URL}}`, `RUN_WORKER=false`, `FRONTEND_URL=https://<frontend-domain>`, `COOKIE_SECURE=true`, `COOKIE_SAMESITE=lax`, `SESSION_DAYS=14`, `SANDBOX_PROVIDER=railway`, `LLM_API_KEY`, `LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai`, `LLM_MODEL=gemini-2.5-flash`, `LLM_INPUT_PER_MILLION`, `LLM_OUTPUT_PER_MILLION`, `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_SETUP_URL=https://<frontend-domain>/api/github/setup-callback`, `GITHUB_CALLBACK_URL=https://<frontend-domain>/api/github/callback` |
+| Worker | Same `DATABASE_URL`, `LLM_*`, `GITHUB_APP_*`, and `SANDBOX_PROVIDER=railway` values as API; set a project `RAILWAY_TOKEN` scoped to this Railway environment. |
+| Frontend | `API_ORIGIN=https://${{API.RAILWAY_PUBLIC_DOMAIN}}` |
+
+Do not put secrets on the frontend. Railway's `RAILWAY_TOKEN` is needed only by the worker that creates Sandboxes. Keep `SANDBOX_PROVIDER=docker` for local Compose. Railway Sandboxes are isolated per-run VMs, and the runner destroys each sandbox after a run. Railway charges for service resources and sandbox CPU, memory, and egress usage; see [Railway pricing](https://docs.railway.com/pricing) and [Sandbox pricing](https://docs.railway.com/sandboxes#pricing). Review your workspace plan and usage limit before creating services.
+
+Once the frontend domain exists, use it as the GitHub App **Homepage URL**, and set the App's **Setup URL** and **User authorization callback URL** to the two `GITHUB_*_URL` values above. The app must be able to access the repositories you want the agent to work on. The runner never receives GitHub or model tokens.
+
+For Vercel, `vercel.json` and `api/[...path].js` remain available as an alternative frontend deployment; set `API_ORIGIN` to the Railway API public origin. Set `VITE_API_PROXY` only for local Vite/Compose use. No production credentials belong in the frontend build.
+
+## Checks
+
+```powershell
+npm run build
+cd backend
+..\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+The API tests use a temporary SQLite database to exercise signup, login, logout, password changes, profile updates, and cross-user ticket/repository isolation. For real local agent execution and PR creation, Docker Desktop, a Gemini API key, a GitHub App installation, and at least one allowed GitHub repository are required.

@@ -1,0 +1,587 @@
+import asyncio
+import hashlib
+import hmac
+import json
+import re
+import secrets
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlencode
+
+import httpx
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from sqlalchemy import func, inspect, or_, select, text
+from sqlalchemy.orm import Session
+
+from .agent import process_queue_job
+from .config import (COOKIE_SAMESITE, COOKIE_SECURE, FRONTEND_URL, GITHUB_CALLBACK_URL, GITHUB_SETUP_URL, GITHUB_APP_CLIENT_ID,
+                     GITHUB_APP_CLIENT_SECRET, GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY, GITHUB_APP_SLUG, LLM_API_KEY, LLM_MODEL,
+                     SESSION_DAYS, SANDBOX_PROVIDER, RUN_WORKER)
+from .db import Base, SessionLocal, engine
+from .models import (GithubInstallation, OAuthState, PullRequest, QueueJob, Repository, Run,
+                     Step, Ticket, User, UserSession, now_utc)
+from .schemas import (LoginCreate, PasswordChange, ProfileUpdate, ReplyCreate,
+                      RepositoryAdd, RepositoryUpdate, SignupCreate, TicketCreate)
+
+app = FastAPI(title="Fixwell API", version="0.2.0")
+worker_task = None
+COOKIE_NAME = "fixwell_session"
+
+SEED = [
+    ("Update footer copyright year", "Change the footer copyright year from 2024 to 2026.", "northstar / marketing-site"),
+    ("Change checkout button label", "Change the checkout button label to ‘Buy now’. Keep the automated tests unchanged.", "northstar / storefront"),
+    ("Change contact phone number", "Can you update the contact number on the website?", "northstar / marketing-site"),
+    ("Adjust mobile hero padding", "Add a little horizontal breathing room to the mobile hero.", "northstar / storefront"),
+    ("Correct the contact heading typo", "Change the contact page heading to ‘Get in touch’. ", "northstar / marketing-site"),
+    ("Update privacy policy date", "Change the effective date in the privacy copy to January 2026.", "northstar / marketing-site"),
+    ("Make the postal code check accept UK codes", "Accept a valid UK postal code in checkout while keeping the tests unchanged.", "northstar / storefront"),
+    ("Change the footer studio name", "Update the footer studio label from Northstar Studio to Northstar Digital.", "northstar / marketing-site"),
+    ("Clarify the support phone update", "Update the phone number. The new value is not specified; ask me before editing.", "northstar / marketing-site"),
+    ("Rename the checkout action", "Change the checkout action text to ‘Place order’. ", "northstar / storefront"),
+]
+DEMO_REPOSITORIES = [
+    {"name": "northstar / marketing-site", "github_url": None, "default_branch": "main", "build_command": "npm run build", "test_command": "npm test", "local_path": "marketing-site"},
+    {"name": "northstar / storefront", "github_url": None, "default_branch": "main", "build_command": "npm run build", "test_command": "npm test", "local_path": "storefront"},
+]
+
+
+def hash_text(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def hash_password(password: str, salt: str | None = None) -> str:
+    salt = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 310_000).hex()
+    return f"pbkdf2_sha256$310000${salt}${digest}"
+
+
+def verify_password(password: str, encoded: str) -> bool:
+    try:
+        _, rounds, salt, expected = encoded.split("$", 3)
+        actual = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), int(rounds)).hex()
+        return hmac.compare_digest(actual, expected)
+    except (ValueError, TypeError):
+        return False
+
+
+def user_json(user: User, installation: GithubInstallation | None = None):
+    return {"id": user.id, "name": user.name, "email": user.email,
+            "githubConnected": installation is not None,
+            "githubAccount": installation.account_login if installation else None}
+
+
+def github_private_key_configured() -> bool:
+    key = GITHUB_APP_PRIVATE_KEY.strip()
+    if not key:
+        return False
+    lines = key.splitlines()
+    return len(lines) >= 3 and lines[0].startswith("-----BEGIN ") and lines[0].endswith("PRIVATE KEY-----") and lines[-1].startswith("-----END ") and lines[-1].endswith("PRIVATE KEY-----")
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def require_user(request: Request, db: Session = Depends(get_db)) -> User:
+    raw = request.cookies.get(COOKIE_NAME)
+    if not raw:
+        raise HTTPException(status_code=401, detail="Sign in to continue.")
+    session = db.scalar(select(UserSession).where(UserSession.token_hash == hash_text(raw), UserSession.expires_at > now_utc()))
+    user = db.get(User, session.user_id) if session else None
+    if not user:
+        raise HTTPException(status_code=401, detail="Your session expired. Sign in again.")
+    return user
+
+
+def set_session(response: Response, db: Session, user: User):
+    raw = secrets.token_urlsafe(48)
+    db.add(UserSession(user_id=user.id, token_hash=hash_text(raw), expires_at=now_utc() + timedelta(days=SESSION_DAYS)))
+    response.set_cookie(COOKIE_NAME, raw, max_age=SESSION_DAYS * 86400, httponly=True,
+                        secure=COOKIE_SECURE, samesite=COOKIE_SAMESITE, path="/")
+
+
+def migrate_and_seed():
+    Base.metadata.create_all(engine)
+    tables = set(inspect(engine).get_table_names())
+    columns_by_table = {table: {column["name"] for column in inspect(engine).get_columns(table)} for table in tables}
+    with engine.begin() as connection:
+        for table in ("tickets", "repositories", "runs"):
+            cols = columns_by_table.get(table, set())
+            if table == "repositories" and table in tables and "is_available" not in cols:
+                connection.execute(text("ALTER TABLE repositories ADD COLUMN is_available BOOLEAN NOT NULL DEFAULT TRUE"))
+            if table == "repositories" and table in tables and "github_repo_id" not in cols:
+                connection.execute(text("ALTER TABLE repositories ADD COLUMN github_repo_id BIGINT"))
+            if table == "tickets" and table in tables and "repository_id" not in cols:
+                connection.execute(text("ALTER TABLE tickets ADD COLUMN repository_id INTEGER REFERENCES repositories(id)"))
+            if table == "runs" and table in tables and "repository_id" not in cols:
+                connection.execute(text("ALTER TABLE runs ADD COLUMN repository_id INTEGER REFERENCES repositories(id)"))
+            if table in tables and "user_id" not in cols:
+                if table == "runs":
+                    continue
+                connection.execute(text(f"ALTER TABLE {table} ADD COLUMN user_id INTEGER REFERENCES users(id)"))
+        if "tickets" in tables and "repo" in columns_by_table.get("tickets", set()):
+            connection.execute(text("UPDATE tickets SET repository_id = (SELECT id FROM repositories WHERE name=tickets.repo) WHERE repository_id IS NULL"))
+            if engine.dialect.name == "postgresql":
+                connection.execute(text("ALTER TABLE tickets DROP COLUMN IF EXISTS repo"))
+        if "runs" in tables:
+            connection.execute(text("UPDATE runs SET repository_id=(SELECT repository_id FROM tickets WHERE tickets.id=runs.ticket_id) WHERE repository_id IS NULL"))
+        if engine.dialect.name == "postgresql" and "repositories" in tables:
+            connection.execute(text("ALTER TABLE repositories DROP CONSTRAINT IF EXISTS repositories_name_key"))
+            # Older schemas created a globally unique index for Repository.name.
+            # Repository names are only unique within one user's account.
+            connection.execute(text("DROP INDEX IF EXISTS ix_repositories_name"))
+            connection.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_repositories_user_name ON repositories (user_id, name)"))
+            connection.execute(text("CREATE INDEX IF NOT EXISTS ix_repositories_name ON repositories (name)"))
+            connection.execute(text("CREATE INDEX IF NOT EXISTS ix_tickets_user_id ON tickets (user_id)"))
+            connection.execute(text("CREATE INDEX IF NOT EXISTS ix_repositories_user_id ON repositories (user_id)"))
+    with SessionLocal() as db:
+        for data in DEMO_REPOSITORIES:
+            if not db.scalar(select(Repository).where(Repository.name == data["name"])):
+                db.add(Repository(**data))
+        db.flush()
+        # Seed demo tickets only on first boot, before any account exists.
+        # This lets users clear their board without tickets returning on restart.
+        if db.scalar(select(func.count(Ticket.id))) == 0 and db.scalar(select(func.count(User.id))) == 0:
+            repos = {r.name: r.id for r in db.scalars(select(Repository)).all()}
+            for n, (title, description, repo) in enumerate(SEED, 1):
+                db.add(Ticket(code=f"FW-{n:03d}", title=title, description=description, repository_id=repos[repo]))
+        db.commit()
+
+
+def install_repository_lock():
+    if engine.dialect.name == "postgresql":
+        with engine.begin() as connection:
+            connection.execute(text("""CREATE OR REPLACE FUNCTION protect_ticket_repository_after_run() RETURNS trigger AS $$ BEGIN IF NEW.repository_id IS DISTINCT FROM OLD.repository_id AND EXISTS (SELECT 1 FROM runs WHERE ticket_id=OLD.id) THEN RAISE EXCEPTION 'ticket repository cannot change after a run starts'; END IF; RETURN NEW; END; $$ LANGUAGE plpgsql"""))
+            connection.execute(text("DROP TRIGGER IF EXISTS tickets_repository_immutable_after_run ON tickets"))
+            connection.execute(text("CREATE TRIGGER tickets_repository_immutable_after_run BEFORE UPDATE OF repository_id ON tickets FOR EACH ROW EXECUTE FUNCTION protect_ticket_repository_after_run()"))
+
+
+def claim_next_job():
+    with SessionLocal() as db:
+        job = db.scalar(select(QueueJob).where(QueueJob.claimed.is_(False)).order_by(QueueJob.queued_at).with_for_update(skip_locked=True).limit(1))
+        if not job: return None
+        job.claimed = True
+        ticket = db.get(Ticket, job.ticket_id)
+        if not ticket: db.commit(); return None
+        ticket.status = "Running"
+        run = Run(ticket_id=ticket.id, repository_id=ticket.repository_id, status="Running")
+        db.add(run); db.flush(); result = run.id; db.commit(); return result
+
+
+async def queue_worker():
+    while True:
+        try:
+            run_id = claim_next_job()
+            if run_id: await process_queue_job(run_id)
+            else: await asyncio.sleep(0.75)
+        except asyncio.CancelledError: break
+        except Exception: await asyncio.sleep(1.5)
+
+
+@app.on_event("startup")
+async def startup():
+    global worker_task
+    migrate_and_seed(); install_repository_lock()
+    if RUN_WORKER:
+        worker_task = asyncio.create_task(queue_worker())
+
+
+@app.on_event("shutdown")
+async def shutdown():
+    if worker_task:
+        worker_task.cancel()
+        try: await worker_task
+        except asyncio.CancelledError: pass
+
+
+def elapsed_label(created_at: datetime) -> str:
+    if created_at.tzinfo is None: created_at = created_at.replace(tzinfo=timezone.utc)
+    seconds = max(0, int((now_utc() - created_at).total_seconds()))
+    return "Just now" if seconds < 60 else f"{seconds // 60} min ago" if seconds < 3600 else f"{seconds // 3600} hr ago"
+
+
+def ticket_json(ticket: Ticket):
+    run = max(ticket.runs, key=lambda item: item.id, default=None); pr = ticket.pull_request
+    steps = [{"label": s.tool, "detail": s.action, "duration": f"{s.duration_ms / 1000:.1f}s" if s.duration_ms else "—", "status": s.status} for s in run.steps] if run else []
+    try: files = json.loads(run.files_changed) if run else []
+    except Exception: files = []
+    return {"id": ticket.code, "title": ticket.title, "repo": ticket.repository.name if ticket.repository else "Repository unavailable",
+            "repoId": ticket.repository_id, "repoUrl": ticket.repository.github_url if ticket.repository else None,
+            "status": ticket.status, "time": elapsed_label(ticket.created_at), "group": "Today", "description": ticket.description,
+            "branch": ticket.branch or f"fixwell/{ticket.code.lower()}", "files": files, "tests": run.tests_result if run else "Not run",
+            "buildStatus": run.build_result if run else "Not run", "tokens": f"{run.tokens:,}" if run else "0",
+            "cost": f"${float(run.cost_usd or 0):.4f}" if run else "$0.0000", "asker": ticket.question, "prUrl": pr.url if pr else None,
+            "steps": steps, "runId": run.id if run else None, "error": run.error if run else None}
+
+
+def owned_ticket(db: Session, user: User, code: str):
+    ticket = db.scalar(select(Ticket).where(Ticket.code == code, Ticket.user_id == user.id))
+    if not ticket: raise HTTPException(status_code=404, detail="Ticket not found")
+    return ticket
+
+
+def enqueue(db: Session, ticket: Ticket):
+    ticket.status = "Queued"; db.add(QueueJob(ticket_id=ticket.id)); db.commit()
+
+
+@app.get("/health")
+def health(): return {"ok": True, "model": LLM_MODEL, "model_configured": bool(LLM_API_KEY), "github_configured": bool(GITHUB_APP_ID and GITHUB_APP_SLUG and GITHUB_APP_CLIENT_ID and GITHUB_APP_CLIENT_SECRET and github_private_key_configured() and GITHUB_SETUP_URL and GITHUB_CALLBACK_URL)}
+
+
+@app.get("/api/status")
+def api_status(user: User = Depends(require_user)):
+    return {"model": LLM_MODEL, "modelConfigured": bool(LLM_API_KEY),
+            "githubConfigured": bool(GITHUB_APP_ID and GITHUB_APP_SLUG and GITHUB_APP_CLIENT_ID and GITHUB_APP_CLIENT_SECRET and github_private_key_configured() and GITHUB_SETUP_URL and GITHUB_CALLBACK_URL),
+            "sandboxProvider": SANDBOX_PROVIDER}
+
+
+@app.post("/api/auth/signup", status_code=201)
+def signup(payload: SignupCreate, response: Response, db: Session = Depends(get_db)):
+    email = payload.email.strip().lower()
+    if db.scalar(select(User).where(func.lower(User.email) == email)): raise HTTPException(status_code=409, detail="An account with this email already exists.")
+    user = User(name=payload.name.strip(), email=email, password_hash=hash_password(payload.password)); db.add(user); db.flush()
+    # Adopt the local demo seed exactly once so the first account can try the complete POC.
+    if db.scalar(select(func.count(User.id))) == 1:
+        db.execute(text("UPDATE repositories SET user_id=:uid WHERE user_id IS NULL"), {"uid": user.id})
+        db.execute(text("UPDATE tickets SET user_id=:uid WHERE user_id IS NULL"), {"uid": user.id})
+    db.commit(); set_session(response, db, user); db.commit()
+    return user_json(user)
+
+
+@app.post("/api/auth/login")
+def login(payload: LoginCreate, response: Response, db: Session = Depends(get_db)):
+    user = db.scalar(select(User).where(func.lower(User.email) == payload.email.strip().lower()))
+    if not user or not verify_password(payload.password, user.password_hash): raise HTTPException(status_code=401, detail="Email or password is incorrect.")
+    set_session(response, db, user); db.commit()
+    install = db.scalar(select(GithubInstallation).where(GithubInstallation.user_id == user.id))
+    return user_json(user, install)
+
+
+@app.post("/api/auth/logout")
+def logout(request: Request, response: Response, db: Session = Depends(get_db)):
+    raw = request.cookies.get(COOKIE_NAME)
+    if raw: db.query(UserSession).filter(UserSession.token_hash == hash_text(raw)).delete(); db.commit()
+    response.delete_cookie(COOKIE_NAME, path="/", httponly=True, secure=COOKIE_SECURE, samesite=COOKIE_SAMESITE)
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+def me(user: User = Depends(require_user), db: Session = Depends(get_db)):
+    return user_json(user, db.scalar(select(GithubInstallation).where(GithubInstallation.user_id == user.id)))
+
+
+@app.patch("/api/profile")
+def update_profile(payload: ProfileUpdate, user: User = Depends(require_user), db: Session = Depends(get_db)):
+    user.name = payload.name.strip(); db.commit()
+    return user_json(user, db.scalar(select(GithubInstallation).where(GithubInstallation.user_id == user.id)))
+
+
+@app.post("/api/profile/password")
+def change_password(payload: PasswordChange, response: Response, user: User = Depends(require_user), db: Session = Depends(get_db)):
+    if not verify_password(payload.current_password, user.password_hash): raise HTTPException(status_code=400, detail="Current password is incorrect.")
+    user.password_hash = hash_password(payload.new_password)
+    db.query(UserSession).filter(UserSession.user_id == user.id).delete(); db.commit()
+    response.delete_cookie(COOKIE_NAME, path="/", httponly=True, secure=COOKIE_SECURE, samesite=COOKIE_SAMESITE)
+    return {"ok": True}
+
+
+@app.get("/api/dashboard")
+def dashboard(user: User = Depends(require_user), db: Session = Depends(get_db)):
+    tickets = db.scalars(select(Ticket).where(Ticket.user_id == user.id).order_by(Ticket.created_at.desc())).all()
+    repos = db.scalars(select(Repository).where(Repository.user_id == user.id, Repository.is_available.is_(True)).order_by(Repository.name)).all()
+    return {"counts": {"total": len(tickets), "queued": sum(t.status == "Queued" for t in tickets), "running": sum(t.status == "Running" for t in tickets), "needsInput": sum(t.status == "Needs input" for t in tickets), "pullRequests": sum(t.status == "PR opened" for t in tickets), "failed": sum(t.status == "Failed" for t in tickets)},
+            "recentTickets": [ticket_json(t) for t in tickets[:8]], "repositories": [repository_json(r) for r in repos]}
+
+
+def repository_json(repo: Repository):
+    return {"id": repo.id, "name": repo.name, "githubUrl": repo.github_url, "defaultBranch": repo.default_branch,
+            "buildCommand": repo.build_command, "testCommand": repo.test_command, "localDemo": bool(repo.local_path), "isAvailable": repo.is_available}
+
+
+@app.get("/api/repositories")
+def list_repositories(user: User = Depends(require_user), db: Session = Depends(get_db)):
+    repos = db.scalars(select(Repository).where(Repository.user_id == user.id, Repository.is_available.is_(True)).order_by(Repository.name)).all()
+    return [repository_json(repo) for repo in repos]
+
+
+@app.patch("/api/repositories/{repo_id}")
+def update_repository(repo_id: int, payload: RepositoryUpdate, user: User = Depends(require_user), db: Session = Depends(get_db)):
+    repo = db.scalar(select(Repository).where(Repository.id == repo_id, Repository.user_id == user.id))
+    if not repo or not repo.is_available: raise HTTPException(status_code=404, detail="Repository not found or no longer allowed by GitHub.")
+    repo.default_branch = payload.default_branch.strip(); repo.build_command = payload.build_command.strip(); repo.test_command = payload.test_command.strip(); db.commit()
+    return repository_json(repo)
+
+
+def installation_settings_url(installation: GithubInstallation) -> str:
+    if installation.account_type.lower() == "organization":
+        return f"https://github.com/organizations/{installation.account_login}/settings/installations/{installation.installation_id}"
+    return f"https://github.com/settings/installations/{installation.installation_id}"
+
+
+@app.post("/api/repositories/add", status_code=201)
+async def add_repository(payload: RepositoryAdd, user: User = Depends(require_user), db: Session = Depends(get_db)):
+    raw_url = payload.github_url.strip()
+    match = re.fullmatch(r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?", raw_url, re.IGNORECASE)
+    if not match:
+        raise HTTPException(status_code=422, detail="Enter a GitHub URL in the form https://github.com/owner/repo, optionally ending in .git.")
+    owner, repo_name = match.groups()
+    installation = db.scalar(select(GithubInstallation).where(GithubInstallation.user_id == user.id))
+    if not installation:
+        raise HTTPException(status_code=409, detail="Connect your GitHub App installation first, then add the repository.")
+
+    try:
+        token = await installation_token(installation.installation_id)
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.get(
+                f"https://api.github.com/repos/{owner}/{repo_name}",
+                headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"},
+            )
+    except Exception as error:
+        raise HTTPException(status_code=502, detail=f"Could not check this repository with your GitHub installation: {error}")
+
+    if response.status_code in {403, 404} and response.headers.get("X-RateLimit-Remaining") != "0":
+        return {"allowed": False, "message": "Give access on GitHub, then retry adding this repository.", "manageUrl": installation_settings_url(installation)}
+    if response.status_code == 403:
+        raise HTTPException(status_code=502, detail="GitHub rate limit reached while checking repository access. Try again shortly.")
+    if response.status_code == 404:
+        raise HTTPException(status_code=404, detail="GitHub could not find this repository.")
+    try:
+        response.raise_for_status()
+    except httpx.HTTPStatusError as error:
+        raise HTTPException(status_code=502, detail=f"GitHub repository check failed ({error.response.status_code}).")
+
+    data = response.json()
+    canonical_url = str(data.get("html_url", f"https://github.com/{owner}/{repo_name}")).rstrip("/")
+    full_name = str(data.get("full_name", f"{owner}/{repo_name}"))
+    repo_id = int(data["id"])
+    existing = db.scalar(select(Repository).where(
+        Repository.user_id == user.id,
+        or_(Repository.github_repo_id == repo_id, func.lower(Repository.github_url) == canonical_url.casefold(), func.lower(Repository.name) == full_name.casefold()),
+    ))
+    if existing and existing.is_available:
+        return {"allowed": True, "alreadyExists": True, "message": "This repository is already added.", "repository": repository_json(existing)}
+    repository = existing or Repository(user_id=user.id, name=full_name, github_url=canonical_url, local_path=None)
+    repository.name = full_name
+    repository.github_url = canonical_url
+    repository.github_repo_id = repo_id
+    repository.default_branch = str(data.get("default_branch") or "main")
+    repository.local_path = None
+    repository.is_available = True
+    if not existing:
+        repository.build_command = "npm run build"
+        repository.test_command = "npm test"
+        db.add(repository)
+    db.commit()
+    db.refresh(repository)
+    return {"allowed": True, "alreadyExists": False, "message": "Repository added. Set its build and test commands below.", "repository": repository_json(repository)}
+
+
+def github_ready():
+    if not (GITHUB_APP_ID and GITHUB_APP_SLUG and GITHUB_APP_CLIENT_ID and GITHUB_APP_CLIENT_SECRET):
+        raise HTTPException(status_code=503, detail="Configure GITHUB_APP_ID, GITHUB_APP_SLUG, GITHUB_APP_CLIENT_ID, GITHUB_APP_CLIENT_SECRET, and GITHUB_APP_PRIVATE_KEY in .env first.")
+    if not github_private_key_configured():
+        raise HTTPException(status_code=503, detail="GITHUB_APP_PRIVATE_KEY must contain the complete PEM text from the GitHub App .pem download, including its BEGIN and END lines. Do not enter the file path or client secret.")
+
+
+@app.get("/api/github/connect")
+def github_connect(user: User = Depends(require_user), db: Session = Depends(get_db)):
+    github_ready(); state = secrets.token_urlsafe(32)
+    if not GITHUB_SETUP_URL or not GITHUB_CALLBACK_URL or not FRONTEND_URL:
+        raise HTTPException(status_code=503, detail="Set GITHUB_SETUP_URL, GITHUB_CALLBACK_URL, and FRONTEND_URL in .env.")
+    db.add(OAuthState(state_hash=hash_text(state), user_id=user.id, expires_at=now_utc()+timedelta(minutes=15))); db.commit()
+    # Start with GitHub user authorization so a previously installed App can
+    # reconnect without sending the user to its already-installed settings page.
+    url = f"https://github.com/login/oauth/authorize?{urlencode({'client_id': GITHUB_APP_CLIENT_ID, 'state': state, 'redirect_uri': GITHUB_CALLBACK_URL})}"
+    return {"url": url}
+
+
+@app.get("/api/github/setup-callback")
+async def github_setup_callback(installation_id: int, state: str, db: Session = Depends(get_db)):
+    item = db.scalar(select(OAuthState).where(OAuthState.state_hash == hash_text(state), OAuthState.expires_at > now_utc()))
+    if not item: return Response("This GitHub connection expired. Return to Fixwell and try again.", status_code=400)
+    item.installation_id = installation_id; db.commit()
+    return Response(status_code=302, headers={"Location": f"https://github.com/login/oauth/authorize?{urlencode({'client_id': GITHUB_APP_CLIENT_ID, 'state': state, 'redirect_uri': GITHUB_CALLBACK_URL})}"})
+
+
+async def app_jwt():
+    import jwt
+    from .config import GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY
+    if not GITHUB_APP_ID or not GITHUB_APP_PRIVATE_KEY: raise HTTPException(status_code=503, detail="Configure GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY in .env.")
+    if not github_private_key_configured():
+        raise HTTPException(status_code=503, detail="GITHUB_APP_PRIVATE_KEY must contain the complete PEM text from the GitHub App .pem download, including its BEGIN and END lines. Do not enter the file path or client secret.")
+    now = int(datetime.now(timezone.utc).timestamp())
+    try:
+        return jwt.encode({"iat": now-30, "exp": now+540, "iss": GITHUB_APP_ID}, GITHUB_APP_PRIVATE_KEY, algorithm="RS256")
+    except Exception as error:
+        raise HTTPException(status_code=503, detail="GITHUB_APP_PRIVATE_KEY could not be parsed. Replace it with the full PEM text from the GitHub App .pem download.") from error
+
+
+async def installation_token(installation_id: int, github_repo_id: int | None = None) -> str:
+    token = await app_jwt()
+    async with httpx.AsyncClient(timeout=30) as client:
+        payload = {"repository_ids": [github_repo_id]} if github_repo_id else {}
+        response = await client.post(f"https://api.github.com/app/installations/{installation_id}/access_tokens", headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}, json=payload)
+    response.raise_for_status(); return response.json()["token"]
+
+
+async def sync_user_repositories(user: User, installation_id: int, db: Session) -> list[Repository]:
+    """Refresh the exact repository set granted to one user's GitHub installation."""
+    token = await installation_token(installation_id)
+    items = []
+    async with httpx.AsyncClient(timeout=30) as client:
+        page = 1
+        while True:
+            response = await client.get(
+                "https://api.github.com/installation/repositories",
+                params={"per_page": 100, "page": page},
+                headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"},
+            )
+            response.raise_for_status()
+            batch = response.json().get("repositories", [])
+            items.extend(batch)
+            if len(batch) < 100:
+                break
+            page += 1
+
+    allowed_urls = set()
+    for item in items:
+        full_name = item["full_name"]
+        html_url = item["html_url"].rstrip("/")
+        allowed_urls.add(html_url.casefold())
+        repo = db.scalar(select(Repository).where(Repository.user_id == user.id, Repository.github_repo_id == int(item["id"])))
+        if not repo:
+            repo = db.scalar(select(Repository).where(Repository.user_id == user.id, func.lower(Repository.github_url) == html_url.casefold()))
+        if not repo:
+            repo = db.scalar(select(Repository).where(Repository.user_id == user.id, func.lower(Repository.name) == full_name.casefold()))
+        if not repo:
+            repo = Repository(user_id=user.id, name=full_name, github_url=html_url, github_repo_id=int(item["id"]), default_branch=item.get("default_branch") or "main", local_path=None)
+            db.add(repo)
+        else:
+            repo.name = full_name
+            repo.github_url = html_url
+            repo.github_repo_id = int(item["id"])
+            repo.default_branch = item.get("default_branch") or repo.default_branch or "main"
+            repo.local_path = None
+        repo.is_available = True
+
+    for repo in db.scalars(select(Repository).where(Repository.user_id == user.id, Repository.github_url.is_not(None))).all():
+        if repo.github_url.rstrip("/").casefold() not in allowed_urls:
+            repo.is_available = False
+    db.commit()
+    return db.scalars(select(Repository).where(Repository.user_id == user.id, Repository.is_available.is_(True)).order_by(Repository.name)).all()
+
+
+@app.get("/api/github/callback")
+async def github_callback(code: str, state: str, db: Session = Depends(get_db)):
+    github_ready()
+    oauth = db.scalar(select(OAuthState).where(OAuthState.state_hash == hash_text(state), OAuthState.expires_at > now_utc()))
+    if not oauth: raise HTTPException(status_code=400, detail="GitHub connection state is missing or expired. Return to Fixwell and try again.")
+    async with httpx.AsyncClient(timeout=30) as client:
+        exchange = await client.post("https://github.com/login/oauth/access_token", headers={"Accept": "application/json"}, data={"client_id": GITHUB_APP_CLIENT_ID, "client_secret": GITHUB_APP_CLIENT_SECRET, "code": code, "redirect_uri": GITHUB_CALLBACK_URL})
+        exchange.raise_for_status(); access_token = exchange.json().get("access_token")
+        if not access_token: raise HTTPException(status_code=400, detail="GitHub did not authorize the app.")
+        headers = {"Authorization": f"Bearer {access_token}", "Accept": "application/vnd.github+json"}
+        who = await client.get("https://api.github.com/user", headers=headers); who.raise_for_status(); gh_user = who.json()
+        installation_items = []
+        page = 1
+        while True:
+            installations = await client.get("https://api.github.com/user/installations", params={"per_page": 100, "page": page}, headers=headers)
+            installations.raise_for_status()
+            batch = installations.json().get("installations", [])
+            installation_items.extend(batch)
+            if len(batch) < 100: break
+            page += 1
+    if oauth.installation_id:
+        match = next((x for x in installation_items if int(x["id"]) == oauth.installation_id), None)
+        if not match: raise HTTPException(status_code=403, detail="That GitHub installation is not available to the authorized GitHub account.")
+    else:
+        match = next((x for x in installation_items if str(x.get("app_id", "")) == str(GITHUB_APP_ID) or str(x.get("app_slug", "")).casefold() == GITHUB_APP_SLUG.casefold()), None)
+        if not match:
+            # First-time users still need to install the App. Setup URL returns
+            # with this state and then resumes the same OAuth authorization.
+            install_url = f"https://github.com/apps/{GITHUB_APP_SLUG}/installations/new?{urlencode({'state': state})}"
+            return Response(status_code=302, headers={"Location": install_url})
+    user = db.get(User, oauth.user_id)
+    if not user: raise HTTPException(status_code=400, detail="Fixwell account no longer exists.")
+    existing = db.scalar(select(GithubInstallation).where(GithubInstallation.user_id == user.id))
+    if existing: existing.installation_id = int(match["id"]); existing.account_login = match["account"]["login"]; existing.account_type = match["account"]["type"]
+    else: db.add(GithubInstallation(user_id=user.id, installation_id=int(match["id"]), account_login=match["account"]["login"], account_type=match["account"]["type"]))
+    db.query(OAuthState).filter(OAuthState.user_id == user.id).delete(); db.commit()
+    try:
+        await sync_user_repositories(user, int(match["id"]), db)
+    except Exception:
+        return Response(status_code=302, headers={"Location": f"{FRONTEND_URL}/?github=connected&sync=failed"})
+    return Response(status_code=302, headers={"Location": f"{FRONTEND_URL}/?github=connected&sync=ok"})
+
+
+@app.post("/api/github/refresh")
+async def github_refresh(user: User = Depends(require_user), db: Session = Depends(get_db)):
+    installation = db.scalar(select(GithubInstallation).where(GithubInstallation.user_id == user.id))
+    if not installation:
+        raise HTTPException(status_code=409, detail="Connect a GitHub App installation before refreshing repositories.")
+    try:
+        repos = await sync_user_repositories(user, installation.installation_id, db)
+    except httpx.HTTPStatusError as error:
+        raise HTTPException(status_code=502, detail=f"GitHub repository refresh failed ({error.response.status_code}). Check the app installation and permissions, then try again.")
+    except Exception as error:
+        raise HTTPException(status_code=502, detail=f"GitHub repository refresh failed: {error}")
+    return {"repositories": [repository_json(repo) for repo in repos], "count": len(repos)}
+
+
+@app.get("/api/github/manage")
+def github_manage(user: User = Depends(require_user), db: Session = Depends(get_db)):
+    installation = db.scalar(select(GithubInstallation).where(GithubInstallation.user_id == user.id))
+    if not installation:
+        raise HTTPException(status_code=409, detail="Connect a GitHub App installation before managing access.")
+    if installation.account_type.lower() == "organization":
+        url = f"https://github.com/organizations/{installation.account_login}/settings/installations/{installation.installation_id}"
+    else:
+        url = f"https://github.com/settings/installations/{installation.installation_id}"
+    return {"url": url}
+
+
+@app.post("/api/github/disconnect")
+def github_disconnect(user: User = Depends(require_user), db: Session = Depends(get_db)):
+    db.query(GithubInstallation).filter(GithubInstallation.user_id == user.id).delete()
+    repos = db.scalars(select(Repository).where(Repository.user_id == user.id, Repository.github_url.is_not(None))).all()
+    for repo in repos:
+        repo.is_available = False
+    db.commit(); return {"ok": True}
+
+
+@app.get("/api/tickets")
+def list_tickets(user: User = Depends(require_user), db: Session = Depends(get_db)):
+    return [ticket_json(t) for t in db.scalars(select(Ticket).where(Ticket.user_id == user.id).order_by(Ticket.created_at.desc(), Ticket.id.desc())).all()]
+
+
+@app.get("/api/tickets/{code}")
+def get_ticket(code: str, user: User = Depends(require_user), db: Session = Depends(get_db)):
+    return ticket_json(owned_ticket(db, user, code))
+
+
+@app.post("/api/tickets", status_code=201)
+def create_ticket(payload: TicketCreate, user: User = Depends(require_user), db: Session = Depends(get_db)):
+    repo = db.scalar(select(Repository).where(Repository.id == payload.repository_id, Repository.user_id == user.id, Repository.is_available.is_(True)))
+    if not repo: raise HTTPException(status_code=422, detail="Select one of your connected repositories.")
+    max_id = int(db.scalar(select(func.max(Ticket.id))) or 0) + 1
+    ticket = Ticket(code=f"FW-{max_id:03d}", user_id=user.id, title=payload.title.strip(), description=payload.description.strip(), repository_id=repo.id, status="Queued")
+    db.add(ticket); db.flush(); db.add(QueueJob(ticket_id=ticket.id)); db.commit(); db.refresh(ticket); return ticket_json(ticket)
+
+
+@app.post("/api/tickets/{code}/run", status_code=202)
+def run_ticket(code: str, user: User = Depends(require_user), db: Session = Depends(get_db)):
+    ticket = owned_ticket(db, user, code)
+    if not ticket.repository or not ticket.repository.is_available:
+        raise HTTPException(status_code=409, detail="This repository is no longer allowed by its GitHub installation. Refresh or manage access before starting a run.")
+    if ticket.status in {"Running", "Needs input"}: raise HTTPException(status_code=409, detail=f"Ticket is currently {ticket.status.lower()}.")
+    enqueue(db, ticket); return {"queued": True, "ticket": ticket_json(ticket)}
+
+
+@app.post("/api/tickets/{code}/reply", status_code=202)
+def reply_to_ticket(code: str, payload: ReplyCreate, user: User = Depends(require_user), db: Session = Depends(get_db)):
+    ticket = owned_ticket(db, user, code)
+    if ticket.status != "Needs input": raise HTTPException(status_code=409, detail="Ticket is not waiting for an answer.")
+    ticket.answer = payload.answer.strip(); ticket.question = None; enqueue(db, ticket); return {"queued": True, "ticket": ticket_json(ticket)}

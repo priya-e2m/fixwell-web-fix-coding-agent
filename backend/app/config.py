@@ -1,0 +1,23 @@
+import os
+
+DATABASE_URL = os.getenv("DATABASE_URL", "postgresql+psycopg://fixwell:fixwell@db:5432/fixwell")
+LLM_API_KEY = os.getenv("LLM_API_KEY", "")
+LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai")
+LLM_MODEL = os.getenv("LLM_MODEL", "gemini-2.0-flash")
+LLM_INPUT_PER_MILLION = float(os.getenv("LLM_INPUT_PER_MILLION", "0.1"))
+LLM_OUTPUT_PER_MILLION = float(os.getenv("LLM_OUTPUT_PER_MILLION", "0.4"))
+GITHUB_APP_SLUG = os.getenv("GITHUB_APP_SLUG", "")
+GITHUB_APP_CLIENT_ID = os.getenv("GITHUB_APP_CLIENT_ID", "")
+GITHUB_APP_CLIENT_SECRET = os.getenv("GITHUB_APP_CLIENT_SECRET", "")
+GITHUB_APP_PRIVATE_KEY = os.getenv("GITHUB_APP_PRIVATE_KEY", "").replace("\\n", "\n")
+GITHUB_APP_ID = os.getenv("GITHUB_APP_ID", "")
+FRONTEND_URL = os.getenv("FRONTEND_URL", "")
+GITHUB_CALLBACK_URL = os.getenv("GITHUB_CALLBACK_URL", "")
+GITHUB_SETUP_URL = os.getenv("GITHUB_SETUP_URL", "")
+COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true"
+COOKIE_SAMESITE = os.getenv("COOKIE_SAMESITE", "lax")
+SESSION_DAYS = int(os.getenv("SESSION_DAYS", "14"))
+SANDBOX_PROVIDER = os.getenv("SANDBOX_PROVIDER", "docker")
+RAILWAY_TOKEN = os.getenv("RAILWAY_TOKEN", "")
+RUN_WORKER = os.getenv("RUN_WORKER", "true").lower() == "true"
+MAX_FIX_ATTEMPTS = 3

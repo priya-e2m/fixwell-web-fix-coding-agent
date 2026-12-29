@@ -1,0 +1,78 @@
+import os
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, patch
+
+_db = tempfile.NamedTemporaryFile(prefix="fixwell-auth-test-", suffix=".sqlite", delete=False)
+_db.close()
+os.environ["DATABASE_URL"] = f"sqlite:///{_db.name}"
+
+from fastapi.testclient import TestClient
+from app.main import app, migrate_and_seed
+from app.db import engine, SessionLocal
+from app.models import GithubInstallation, Repository
+
+
+class AuthApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        migrate_and_seed()
+
+    def test_auth_cookie_and_user_isolation(self):
+        one = TestClient(app)
+        two = TestClient(app)
+        first = one.post("/api/auth/signup", json={"name": "Priya", "email": "one@example.test", "password": "a-long-password-1"})
+        self.assertEqual(first.status_code, 201, first.text)
+        self.assertIn("httponly", first.headers.get("set-cookie", "").lower())
+        self.assertEqual(len(one.get("/api/repositories").json()), 2)
+        with SessionLocal() as db:
+            db.add(GithubInstallation(user_id=first.json()["id"], installation_id=431, account_login="priya", account_type="User"))
+            db.commit()
+        managed = one.get("/api/github/manage")
+        self.assertEqual(managed.status_code, 200, managed.text)
+        self.assertEqual(managed.json()["url"], "https://github.com/settings/installations/431")
+        with SessionLocal() as db:
+            allowed = db.query(Repository).filter(Repository.user_id == first.json()["id"]).all()
+        with patch("app.main.sync_user_repositories", new_callable=AsyncMock, return_value=allowed):
+            refreshed = one.post("/api/github/refresh")
+        self.assertEqual(refreshed.status_code, 200, refreshed.text)
+        self.assertEqual(refreshed.json()["count"], 2)
+        seeded = one.get("/api/tickets").json()
+        self.assertEqual(len(seeded), 10)
+        repo_id = one.get("/api/repositories").json()[0]["id"]
+        created = one.post("/api/tickets", json={"title": "Account scoped ticket", "description": "A ticket owned by the first account.", "repository_id": repo_id})
+        self.assertEqual(created.status_code, 201, created.text)
+        code = created.json()["id"]
+
+        second = two.post("/api/auth/signup", json={"name": "Sam", "email": "two@example.test", "password": "another-password-2"})
+        self.assertEqual(second.status_code, 201, second.text)
+        self.assertEqual(two.get("/api/tickets").json(), [])
+        self.assertEqual(two.get("/api/repositories").json(), [])
+        self.assertEqual(two.post("/api/github/refresh").status_code, 409)
+        self.assertEqual(two.get(f"/api/tickets/{code}").status_code, 404)
+        self.assertEqual(two.post("/api/tickets", json={"title": "Cross account", "description": "Try to use a different user's repo.", "repository_id": repo_id}).status_code, 422)
+
+        one.post("/api/auth/logout")
+        self.assertEqual(one.get("/api/auth/me").status_code, 401)
+        logged_in = one.post("/api/auth/login", json={"email": "one@example.test", "password": "a-long-password-1"})
+        self.assertEqual(logged_in.status_code, 200, logged_in.text)
+        self.assertEqual(one.get("/api/auth/me").json()["email"], "one@example.test")
+        one.patch("/api/profile", json={"name": "Priya Updated"})
+        self.assertEqual(one.get("/api/auth/me").json()["name"], "Priya Updated")
+        changed = one.post("/api/profile/password", json={"current_password": "a-long-password-1", "new_password": "new-long-password-3"})
+        self.assertEqual(changed.status_code, 200, changed.text)
+        self.assertEqual(one.get("/api/auth/me").status_code, 401)
+        self.assertEqual(one.post("/api/auth/login", json={"email": "one@example.test", "password": "new-long-password-3"}).status_code, 200)
+        one.close(); two.close()
+
+    @classmethod
+    def tearDownClass(cls):
+        engine.dispose()
+        try:
+            os.unlink(_db.name)
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    unittest.main()
