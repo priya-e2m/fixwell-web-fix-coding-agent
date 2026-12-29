@@ -79,6 +79,14 @@ type Repository = {
 type Account = { id: number; name: string; email: string; githubConnected: boolean; githubAccount?: string | null }
 type ServiceStatus = { model: string; modelConfigured: boolean; githubConfigured: boolean; sandboxProvider: string }
 type AgentRules = { maxFixAttempts: number; requestsPerMinute: number; authMode: string; sessionDays: number }
+type AuthSession = { authenticated: boolean; sessionExpired: boolean; user?: Account }
+
+class ApiError extends Error {
+  constructor(message: string, readonly status: number, readonly retryAfterSeconds?: number) {
+    super(message)
+    this.name = 'ApiError'
+  }
+}
 
 async function apiCall<T>(path: string, init?: RequestInit): Promise<T> {
   const base = import.meta.env.VITE_API_BASE_URL || '/api'
@@ -87,7 +95,16 @@ async function apiCall<T>(path: string, init?: RequestInit): Promise<T> {
     headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
   })
   const payload = await response.json().catch(() => ({}))
-  if (!response.ok) throw new Error(payload.detail || `Request failed (${response.status})`)
+  if (!response.ok) {
+    const retryAfter = Number(response.headers.get('Retry-After'))
+    const waitMessage = response.status === 429 && Number.isFinite(retryAfter) && retryAfter > 0
+      ? ` Try again in ${retryAfter} seconds.`
+      : ''
+    const sessionMessage = response.status === 401 && !path.startsWith('/auth/login') && !path.startsWith('/auth/signup')
+      ? 'Your session expired. Please sign in again.'
+      : (payload.detail || `Request failed (${response.status})`)
+    throw new ApiError(`${sessionMessage}${waitMessage}`, response.status, waitMessage ? retryAfter : undefined)
+  }
   return payload as T
 }
 
@@ -166,9 +183,14 @@ export function App() {
 
   useEffect(() => {
     let active = true
-    apiCall<Account>('/auth/me').then((me) => {
-      if (active) { setAccount(me); setProfileName(me.name); setPage('board') }
-    }).catch(() => { if (active) setAccount(null) })
+    apiCall<AuthSession>('/auth/session').then((session) => {
+      if (!active) return
+      if (session.authenticated && session.user) { setAccount(session.user); setProfileName(session.user.name); setPage('board') }
+      else {
+        setAccount(null)
+        if (session.sessionExpired) setAuthNotice('Your previous session expired after the security update. Please sign in again.')
+      }
+    }).catch((error) => { if (active) { setAccount(null); setAuthNotice(error instanceof Error ? error.message : 'Could not check your sign-in session.') } })
     const params = new URLSearchParams(window.location.search)
     if (params.has('github')) { setAuthNotice(params.get('sync') === 'failed' ? 'GitHub connected, but repository sync failed. Use Refresh repos to retry.' : 'GitHub connected and repositories synced.'); window.history.replaceState({}, '', window.location.pathname) }
     return () => { active = false }
@@ -194,9 +216,15 @@ export function App() {
         }
       } catch (error) {
         if (active) {
-          setApiConnected(false)
+          const expiredSession = error instanceof ApiError && error.status === 401
+          setApiConnected(error instanceof ApiError && error.status === 429)
           setApiError(error instanceof Error ? error.message : 'API unavailable')
-          if (error instanceof Error && error.message.includes('Sign in')) { setAccount(null); setPage('landing') }
+          if (expiredSession) {
+            setAccount(null)
+            setAuthMode('signin')
+            setAuthNotice(error.message)
+            setPage('landing')
+          }
         }
       }
     }

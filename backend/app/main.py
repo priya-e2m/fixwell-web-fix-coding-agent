@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -42,7 +43,8 @@ def consume_rate_limit(key: str, limit: int):
         if now - start >= 60:
             start, count = now, 0
         if count >= limit:
-            raise HTTPException(status_code=429, detail="Rate limit reached. Wait a minute and try again.", headers={"Retry-After": "60"})
+            retry_after = max(1, math.ceil(60 - (now - start)))
+            raise HTTPException(status_code=429, detail="Rate limit reached.", headers={"Retry-After": str(retry_after)})
         _rate_buckets[key] = (start, count + 1)
         if len(_rate_buckets) > 5000:
             for bucket, (bucket_start, _) in list(_rate_buckets.items()):
@@ -346,6 +348,30 @@ def logout(request: Request, response: Response, db: Session = Depends(get_db)):
 @app.get("/api/auth/me")
 def me(user: User = Depends(require_user), db: Session = Depends(get_db)):
     return user_json(user, db.scalar(select(GithubInstallation).where(GithubInstallation.user_id == user.id)))
+
+
+@app.get("/api/auth/session")
+def auth_session(request: Request, db: Session = Depends(get_db)):
+    raw = request.cookies.get(COOKIE_NAME)
+    if not raw:
+        return {"authenticated": False, "sessionExpired": False}
+    try:
+        claims = jwt.decode(raw, JWT_SECRET, algorithms=["HS256"], issuer=JWT_ISSUER,
+                            options={"require": ["sub", "jti", "exp", "iss"]})
+        user_id = int(claims["sub"])
+        session = db.scalar(select(UserSession).where(
+            UserSession.token_hash == hash_text(str(claims["jti"])),
+            UserSession.user_id == user_id,
+            UserSession.expires_at > now_utc(),
+        ))
+    except (jwt.PyJWTError, TypeError, ValueError, KeyError):
+        session = None
+        user_id = None
+    user = db.get(User, user_id) if session and user_id else None
+    if not user:
+        return {"authenticated": False, "sessionExpired": True}
+    return {"authenticated": True, "sessionExpired": False,
+            "user": user_json(user, db.scalar(select(GithubInstallation).where(GithubInstallation.user_id == user.id)))}
 
 
 def user_preferences_json(db: Session, user: User):
