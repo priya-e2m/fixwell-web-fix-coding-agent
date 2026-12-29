@@ -60,6 +60,27 @@ def update_step(step_id: int, action: str, status="done", duration_ms=0, tokens=
         db.commit()
 
 
+def provider_retry_after(headers) -> int | None:
+    retry_after = headers.get("retry-after")
+    if retry_after:
+        try:
+            seconds = float(retry_after)
+            if seconds > 0:
+                return max(1, int(seconds + 0.999))
+        except (TypeError, ValueError):
+            pass
+    reset_at = headers.get("x-ratelimit-reset")
+    if reset_at:
+        try:
+            reset_epoch = float(reset_at) / 1000
+            seconds = reset_epoch - time.time()
+            if seconds > 0:
+                return max(1, int(seconds + 0.999))
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
 def ticket_and_run(run_id: int):
     with SessionLocal() as db:
         run = db.get(Run, run_id)
@@ -249,7 +270,19 @@ async def run_agent(run_id: int):
                         response = await asyncio.wait_for(client.post(f"{LLM_BASE_URL.rstrip('/')}/chat/completions", headers={"Authorization": f"Bearer {LLM_API_KEY}"}, json={"model": LLM_MODEL, "messages": messages, "tools": TOOLS, "tool_choice": "auto"}), timeout=60)
                     response.raise_for_status()
                 except Exception as exc:
-                    update_step(decision_step, f"Model request failed: {str(exc) or type(exc).__name__}", "failed", int((time.perf_counter()-started)*1000))
+                    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+                        retry_after = provider_retry_after(exc.response.headers)
+                        if retry_after is not None:
+                            detail = f"OpenRouter rate limit reached. Try this ticket again in about {retry_after} seconds."
+                        elif exc.response.headers.get("x-should-retry", "").lower() == "false":
+                            detail = "OpenRouter rejected this request because it exceeds a configured capacity limit. Retrying unchanged will not help; shorten the ticket context or adjust the model limit."
+                        else:
+                            detail = "OpenRouter rate limit reached, but it did not provide a retry time. Wait a few minutes, check your free-model quota or model availability, then retry this ticket."
+                    else:
+                        detail = f"Model request failed: {str(exc) or type(exc).__name__}"
+                    update_step(decision_step, detail, "failed", int((time.perf_counter()-started)*1000))
+                    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+                        raise RuntimeError(detail) from exc
                     raise
                 payload = response.json()
                 usage = payload.get("usage", {})
