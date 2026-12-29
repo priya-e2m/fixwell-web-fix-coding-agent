@@ -216,10 +216,17 @@ async def run_agent(run_id: int):
         root = Path(temp) / "workspace"
         root.mkdir()
         runner = RailwaySandboxRunner(root) if SANDBOX_PROVIDER == "railway" else DockerRunner(root)
+        phase_step = None
+        phase_started = time.perf_counter()
         try:
-            started = time.perf_counter()
+            phase_step = add_step(run_id, "prepare_repo", f"Cloning {repository.name} ({repository.default_branch})…", "running")
             await prepare_repo(repository, root)
+            update_step(phase_step, f"Cloned {repository.name} ({repository.default_branch}).", duration_ms=int((time.perf_counter()-phase_started)*1000))
+            phase_started = time.perf_counter()
+            phase_step = add_step(run_id, "start_runner", f"Starting isolated {SANDBOX_PROVIDER} container…", "running")
             runner.start()
+            update_step(phase_step, f"Isolated {SANDBOX_PROVIDER} container is ready.", duration_ms=int((time.perf_counter()-phase_started)*1000))
+            phase_step = None
             read_paths: set[str] = set()
             changed: set[str] = set()
             attempts = 0
@@ -331,6 +338,8 @@ async def run_agent(run_id: int):
                         pass
             raise RuntimeError("Agent stopped after reaching the tool-call limit.")
         except Exception as exc:
+            if phase_step is not None:
+                update_step(phase_step, f"Setup failed: {str(exc) or type(exc).__name__}"[:12000], "failed", int((time.perf_counter()-phase_started)*1000))
             add_step(run_id, "finish", str(exc)[:5000], "failed")
             with SessionLocal() as db:
                 item = db.get(Ticket, ticket.id); current = db.get(Run, run_id)
