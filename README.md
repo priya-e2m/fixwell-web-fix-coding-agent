@@ -34,7 +34,7 @@ The local frontend proxies the two callback URLs to FastAPI. The connect flow fi
 
 ## Agent and sandbox rules
 
-Only `search`, `read_file`, `edit_file`, `run_build`, `run_tests`, `ask_question`, and `finish` are exposed. The backend checks read-before-edit and blocks tests, package files, lockfiles, and `.github/`. Build and test commands use a package-manager allowlist. Each local run uses a new network-disabled Docker container with no application secrets. The runner is behind a Python interface; `SANDBOX_PROVIDER=railway` selects the optional Railway Sandbox adapter.
+Only `search`, `read_file`, `edit_file`, `run_build`, `run_tests`, `ask_question`, and `finish` are exposed. The backend checks read-before-edit and blocks tests, package files, lockfiles, and `.github/`. Build and test commands use a package-manager allowlist. Each local run uses a new network-disabled Docker container with no application secrets. The runner is behind a Python interface; `SANDBOX_PROVIDER=railway` or `SANDBOX_PROVIDER=vercel` selects a remote sandbox adapter.
 
 `LLM_API_KEY`, `LLM_BASE_URL`, and `LLM_MODEL` configure the Gemini-compatible OpenAI chat-completions endpoint. Token usage and estimated cost are recorded on each run step. Without the key, the run is recorded as failed with an actionable log entry. `GITHUB_APP_*` values are only read by the API process.
 
@@ -59,7 +59,20 @@ Do not put secrets on the frontend. Railway's `RAILWAY_TOKEN` is needed only by 
 
 Once the frontend domain exists, use it as the GitHub App **Homepage URL**, and set the App's **Setup URL** and **User authorization callback URL** to the two `GITHUB_*_URL` values above. The app must be able to access the repositories you want the agent to work on. The runner never receives GitHub or model tokens.
 
-For Vercel, `vercel.json` and `api/[...path].js` remain available as an alternative frontend deployment; set `API_ORIGIN` to the Railway API public origin. Set `VITE_API_PROXY` only for local Vite/Compose use. No production credentials belong in the frontend build.
+### Use Vercel Sandbox with a Render backend
+
+The API or worker can stay on Render and create disposable Vercel Sandboxes through the Python SDK. In the Render service that runs ticket jobs (the API when `RUN_WORKER=true`, or the worker service otherwise), add:
+
+| Variable | Value |
+| --- | --- |
+| `SANDBOX_PROVIDER` | `vercel` |
+| `VERCEL_TOKEN` | A Vercel access token; keep it only on the server-side Render service |
+| `VERCEL_TEAM_ID` | The Vercel team ID that owns the project |
+| `VERCEL_PROJECT_ID` | The Vercel project ID that will own the sandboxes |
+
+Create the access token in Vercel **Account Settings → Tokens**. Find the project and team IDs in Vercel project/team settings; if the Vercel frontend repo is linked locally, `.vercel/project.json` contains `projectId` and `orgId`. Then redeploy the Render API/worker so it installs `vercel-sandbox` and reads the variables. The frontend needs no Vercel Sandbox token or environment variables. Each ticket gets a non-persistent sandbox, receives only repository files, and is destroyed after the run. `SANDBOX_PROVIDER=docker` remains the local Compose setting.
+
+Vercel Sandbox has included Hobby usage limits and can charge after you move to a paid plan or exceed the free allowance; check the current [Sandbox pricing and quotas](https://vercel.com/docs/sandbox/pricing-and-quotas) before running tickets. For Vercel-hosted frontend deployment, `vercel.json` and `api/[...path].js` proxy `/api` to the external backend; set `API_ORIGIN` to the Render API URL. Set `VITE_API_PROXY` only for local Vite/Compose use. No production credentials belong in the frontend build.
 
 ## Checks
 

@@ -17,7 +17,7 @@ from .config import (LLM_API_KEY, LLM_BASE_URL, LLM_INPUT_PER_MILLION, LLM_MODEL
 from .db import SessionLocal
 from .models import GithubInstallation, PullRequest, Repository, Run, Step, Ticket, now_utc
 from .policy import normalize_repo_path, safe_repo_path
-from .runner import DockerRunner, RailwaySandboxRunner
+from .runner import DockerRunner, RailwaySandboxRunner, VercelSandboxRunner
 
 TOOLS = [
     {"type": "function", "function": {"name": "search", "description": "Search repository text for a phrase or code symbol.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"], "additionalProperties": False}}},
@@ -215,7 +215,12 @@ async def run_agent(run_id: int):
     with tempfile.TemporaryDirectory(prefix="fixwell-") as temp:
         root = Path(temp) / "workspace"
         root.mkdir()
-        runner = RailwaySandboxRunner(root) if SANDBOX_PROVIDER == "railway" else DockerRunner(root)
+        if SANDBOX_PROVIDER == "railway":
+            runner = RailwaySandboxRunner(root)
+        elif SANDBOX_PROVIDER == "vercel":
+            runner = VercelSandboxRunner(root)
+        else:
+            runner = DockerRunner(root)
         phase_step = None
         phase_started = time.perf_counter()
         try:

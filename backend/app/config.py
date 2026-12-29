@@ -29,5 +29,8 @@ COOKIE_SAMESITE = os.getenv("COOKIE_SAMESITE", "lax")
 SESSION_DAYS = int(os.getenv("SESSION_DAYS", "14"))
 SANDBOX_PROVIDER = os.getenv("SANDBOX_PROVIDER", "docker")
 RAILWAY_TOKEN = os.getenv("RAILWAY_TOKEN", "")
+VERCEL_TOKEN = os.getenv("VERCEL_TOKEN", "")
+VERCEL_TEAM_ID = os.getenv("VERCEL_TEAM_ID", "")
+VERCEL_PROJECT_ID = os.getenv("VERCEL_PROJECT_ID", "")
 RUN_WORKER = os.getenv("RUN_WORKER", "true").lower() == "true"
 MAX_FIX_ATTEMPTS = 3

@@ -5,12 +5,13 @@ import tarfile
 import uuid
 import re
 import shlex
+from datetime import timedelta
 from pathlib import Path
 
 import docker
 from docker.errors import ImageNotFound
 
-from .config import RAILWAY_TOKEN
+from .config import RAILWAY_TOKEN, VERCEL_PROJECT_ID, VERCEL_TEAM_ID, VERCEL_TOKEN
 
 
 def fixed_package_command(command: str, kind: str) -> list[str]:
@@ -146,3 +147,81 @@ class RailwaySandboxRunner:
                 self.invoke("destroy", id=self.sandbox_id)
             except Exception:
                 pass
+
+
+class VercelSandboxRunner:
+    """Fresh, disposable Vercel microVM per ticket; Vercel credentials stay in the API."""
+
+    def __init__(self, workdir: Path):
+        self.workdir = workdir
+        self.client = None
+        self.context = None
+        self.box = None
+
+    def start(self):
+        if not all((VERCEL_TOKEN, VERCEL_TEAM_ID, VERCEL_PROJECT_ID)):
+            raise RuntimeError("Set VERCEL_TOKEN, VERCEL_TEAM_ID, and VERCEL_PROJECT_ID on the API service before using SANDBOX_PROVIDER=vercel.")
+        try:
+            from vercel.sandbox.sync import SandboxServiceOptions, SyncSandboxClient
+        except ImportError as exc:
+            raise RuntimeError("The Vercel Sandbox SDK is missing from this API build. Redeploy the backend after its dependencies update.") from exc
+
+        # The SDK reads the three VERCEL_* values from this server process.
+        self.client = SyncSandboxClient.create(options=SandboxServiceOptions())
+        self.context = self.client.create_sandbox(
+            persistent=False,
+            execution_time_limit=timedelta(minutes=20),
+            name=f"fixwell-{uuid.uuid4().hex[:20]}",
+        )
+        self.box = self.context.__enter__()
+        self.sync()
+        if (self.workdir / "package.json").exists():
+            install = ["npm", "ci"] if (self.workdir / "package-lock.json").exists() else ["npm", "install", "--no-save"]
+            code, output = self._run(install, timeout=180)
+            if code != 0:
+                raise RuntimeError(f"Dependency setup failed (exit {code}): {output}")
+
+    def sync(self):
+        if not self.box:
+            raise RuntimeError("Runner is not started")
+        self.box.fs.mkdir("/workspace", recursive=True)
+        with self.box.fs.batch(cwd="/workspace") as batch:
+            for path in self.workdir.rglob("*"):
+                if path.is_file() and not any(part in {".git", "node_modules"} for part in path.parts):
+                    relative = path.relative_to(self.workdir).as_posix()
+                    batch.write_bytes(relative, path.read_bytes())
+
+    def _run(self, fixed_args: list[str], timeout: int = 90):
+        if not self.box:
+            raise RuntimeError("Runner is not started")
+        result = self.box.run_command(
+            fixed_args[0], fixed_args[1:], cwd="/workspace", kill_after=timeout, capture_output=True,
+        )
+        output = ((result.stdout or b"") + (result.stderr or b"")).decode("utf-8", errors="replace")[-12000:]
+        return int(result.returncode), output
+
+    def command(self, fixed_args: list[str]):
+        return self._run(fixed_args)
+
+    def build(self, command: str):
+        self.sync()
+        return self.command(fixed_package_command(command, "build"))
+
+    def tests(self, command: str):
+        self.sync()
+        return self.command(fixed_package_command(command, "test"))
+
+    def close(self):
+        if self.context:
+            try:
+                self.context.__exit__(None, None, None)
+            except Exception:
+                pass
+            self.context = None
+            self.box = None
+        if self.client:
+            try:
+                self.client.close()
+            except Exception:
+                pass
+            self.client = None
