@@ -65,6 +65,56 @@ class AuthApiTests(unittest.TestCase):
         self.assertEqual(one.post("/api/auth/login", json={"email": "one@example.test", "password": "new-long-password-3"}).status_code, 200)
         one.close(); two.close()
 
+    def test_fresh_account_github_setup_progress(self):
+        client = TestClient(app)
+        signed_up = client.post("/api/auth/signup", json={
+            "name": "New User", "email": "github-guide@example.test", "password": "a-long-password-4",
+        })
+        self.assertEqual(signed_up.status_code, 201, signed_up.text)
+        user_id = signed_up.json()["id"]
+
+        guide = client.get("/api/github/setup-guide")
+        self.assertEqual(guide.status_code, 200, guide.text)
+        self.assertFalse(guide.json()["hasInstallation"])
+        self.assertFalse(guide.json()["hasRepository"])
+        self.assertFalse(guide.json()["firstTicketCreated"])
+        self.assertFalse(guide.json()["skipped"])
+        self.assertEqual(client.post("/api/tickets", json={
+            "title": "Blocked without a connected repo", "description": "A fresh account cannot use a local demo repo.",
+            "repository_id": 1,
+        }).status_code, 422)
+
+        skipped = client.post("/api/github/setup-guide/skip")
+        self.assertEqual(skipped.status_code, 200, skipped.text)
+        self.assertTrue(skipped.json()["skipped"])
+        self.assertFalse(skipped.json()["hasRepository"])
+
+        with SessionLocal() as db:
+            db.add(GithubInstallation(user_id=user_id, installation_id=987654, account_login="new-user", account_type="User"))
+            repository = Repository(
+                user_id=user_id, name="new-user/demo-site", github_url="https://github.com/new-user/demo-site",
+                github_repo_id=987654, default_branch="trunk", build_command="npm run build",
+                test_command="npm test", local_path=None, is_available=True,
+            )
+            db.add(repository)
+            db.commit()
+            db.refresh(repository)
+            repository_id = repository.id
+
+        guide = client.get("/api/github/setup-guide").json()
+        self.assertTrue(guide["hasInstallation"])
+        self.assertTrue(guide["hasRepository"])
+        self.assertTrue(guide["commandsReady"])
+        self.assertFalse(guide["skipped"])
+        self.assertEqual(guide["repositories"][0]["defaultBranch"], "trunk")
+        created = client.post("/api/tickets", json={
+            "title": "First connected ticket", "description": "This ticket uses the allowed GitHub repository.",
+            "repository_id": repository_id,
+        })
+        self.assertEqual(created.status_code, 201, created.text)
+        self.assertTrue(client.get("/api/github/setup-guide").json()["firstTicketCreated"])
+        client.close()
+
     @classmethod
     def tearDownClass(cls):
         engine.dispose()

@@ -80,6 +80,8 @@ type Account = { id: number; name: string; email: string; githubConnected: boole
 type ServiceStatus = { model: string; modelConfigured: boolean; githubConfigured: boolean; sandboxProvider: string }
 type AgentRules = { maxFixAttempts: number; requestsPerMinute: number; authMode: string; sessionDays: number }
 type AuthSession = { authenticated: boolean; sessionExpired: boolean; user?: Account }
+type GithubSetupGuide = { hasInstallation: boolean; installationAccount: string | null; repositories: Repository[]; repositoryCount: number; hasRepository: boolean; commandsReady: boolean; firstTicketCreated: boolean; firstTicketCount: number; skipped: boolean; organizationPending: boolean; githubAppAvailable: boolean; installUrl: string | null; manageUrl: string | null }
+type SetupNotice = { message: string; action: 'connect' | 'manage' | 'refresh' }
 
 class ApiError extends Error {
   constructor(message: string, readonly status: number, readonly retryAfterSeconds?: number) {
@@ -164,6 +166,9 @@ export function App() {
   const [repoAccessUrl, setRepoAccessUrl] = useState('')
   const [addingRepository, setAddingRepository] = useState(false)
   const [refreshingRepos, setRefreshingRepos] = useState(false)
+  const [githubSetupGuide, setGithubSetupGuide] = useState<GithubSetupGuide | null>(null)
+  const [githubSetupMessage, setGithubSetupMessage] = useState<SetupNotice | null>(null)
+  const [skippingSetup, setSkippingSetup] = useState(false)
   const [agentRules, setAgentRules] = useState<AgentRules>({ maxFixAttempts: 3, requestsPerMinute: 60, authMode: 'JWT in an httpOnly cookie, backed by revocable per-user database sessions', sessionDays: 14 })
   const [rulesMessage, setRulesMessage] = useState('')
   const [savingRules, setSavingRules] = useState(false)
@@ -193,9 +198,25 @@ export function App() {
       }
     }).catch((error) => { if (active) { setAccount(null); setAuthNotice(error instanceof Error ? error.message : 'Could not check your sign-in session.') } })
     const params = new URLSearchParams(window.location.search)
-    if (params.has('github')) { setAuthNotice(params.get('sync') === 'failed' ? 'GitHub connected, but repository sync failed. Use Refresh repos to retry.' : 'GitHub connected and repositories synced.'); window.history.replaceState({}, '', window.location.pathname) }
+    const githubState = params.get('github')
+    if (githubState === 'cancelled') setGithubSetupMessage({ message: 'GitHub setup was canceled. You can safely try again.', action: 'connect' })
+    else if (githubState === 'pending') setGithubSetupMessage({ message: 'Your organization needs to approve this GitHub App. After approval, check again to finish connecting.', action: 'connect' })
+    else if (githubState === 'expired') setGithubSetupMessage({ message: 'This GitHub setup link expired. Start again to create a fresh secure link.', action: 'connect' })
+    else if (githubState === 'empty') setGithubSetupMessage({ message: 'GitHub connected, but no repositories were selected. Give the app access to at least one repository, then refresh.', action: 'manage' })
+    else if (githubState === 'connected' && params.get('sync') === 'failed') setGithubSetupMessage({ message: 'GitHub connected, but repository sync did not finish. Try refreshing the repositories.', action: 'refresh' })
+    else if (githubState === 'connected') setGithubSetupMessage({ message: 'GitHub connected and your allowed repositories are ready.', action: 'refresh' })
+    if (githubState) window.history.replaceState({}, '', window.location.pathname)
     return () => { active = false }
   }, [])
+
+  useEffect(() => {
+    if (!account) { setGithubSetupGuide(null); return }
+    let active = true
+    apiCall<GithubSetupGuide>('/github/setup-guide').then((guide) => { if (active) setGithubSetupGuide(guide) }).catch((error) => {
+      if (active) setGithubSetupMessage({ message: error instanceof Error ? error.message : 'Could not load GitHub setup.', action: 'connect' })
+    })
+    return () => { active = false }
+  }, [account?.id])
 
   useEffect(() => {
     if (!account) return
@@ -292,7 +313,32 @@ export function App() {
 
   const connectGithub = async () => {
     try { const result = await apiCall<{ url: string }>('/github/connect'); window.location.assign(result.url) }
-    catch (error) { setProfileMessage(error instanceof Error ? error.message : 'Could not start GitHub connection.') }
+    catch (error) {
+      const message = error instanceof Error ? error.message : 'Could not start GitHub connection.'
+      setProfileMessage(message)
+      setGithubSetupMessage({ message, action: 'connect' })
+    }
+  }
+
+  const reloadGithubSetup = async () => {
+    const guide = await apiCall<GithubSetupGuide>('/github/setup-guide')
+    setGithubSetupGuide(guide)
+    return guide
+  }
+
+  const skipGithubSetup = async () => {
+    setSkippingSetup(true)
+    try { setGithubSetupGuide(await apiCall<GithubSetupGuide>('/github/setup-guide/skip', { method: 'POST' })) }
+    catch (error) { setGithubSetupMessage({ message: error instanceof Error ? error.message : 'Could not skip setup.', action: 'connect' }) }
+    finally { setSkippingSetup(false) }
+  }
+
+  const retryGithubSetup = async () => {
+    const action = githubSetupMessage?.action
+    setGithubSetupMessage(null)
+    if (action === 'manage') { await manageGithubAccess(); return }
+    if (action === 'refresh') { await refreshGithubRepos(); return }
+    await connectGithub()
   }
 
   const refreshGithubRepos = async () => {
@@ -301,8 +347,11 @@ export function App() {
       const result = await apiCall<{ repositories: Repository[]; count: number }>('/github/refresh', { method: 'POST' })
       setRepositories((current) => [...current.filter((repo) => repo.localDemo), ...result.repositories.filter((repo) => !repo.localDemo)])
       setProfileMessage(`Repository access refreshed. ${result.count} GitHub ${result.count === 1 ? 'repository' : 'repositories'} available.`)
+      const guide = await reloadGithubSetup()
+      setGithubSetupMessage(guide.hasRepository ? null : { message: 'No repositories are currently allowed. Select at least one in GitHub, then refresh.', action: 'manage' })
     } catch (error) {
       setProfileMessage(error instanceof Error ? error.message : 'Could not refresh GitHub repositories.')
+      setGithubSetupMessage({ message: error instanceof Error ? error.message : 'Could not refresh GitHub repositories.', action: 'refresh' })
     } finally {
       setRefreshingRepos(false)
     }
@@ -339,6 +388,8 @@ export function App() {
       }
       setRepoUrl('')
       setRepoAddMessage(result.message)
+      const guide = await reloadGithubSetup()
+      if (guide.hasRepository) setGithubSetupMessage(null)
     } catch (error) {
       setRepoAddMessage(error instanceof Error ? error.message : 'Could not add this GitHub repository.')
     } finally {
@@ -837,9 +888,35 @@ export function App() {
                 </div>
                 <div className="flex gap-2">
                   <span className="inline-flex items-center gap-2 rounded-full border border-[#e7e4e1] bg-white px-3 py-2 text-xs text-[#4d514f]"><span className={`w-2 h-2 rounded-full ${serviceStatus?.modelConfigured ? 'bg-emerald-500' : 'bg-[#9aa1a4]'}`} />{serviceStatus?.modelConfigured ? `${serviceStatus.model} ready` : 'Add Gemini API key'}</span>
-                  <button type="button" onClick={() => navigate('new')} className="inline-flex items-center gap-2 rounded-xl bg-[#171a1c] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#2b3033] border-0 cursor-pointer"><Plus size={14} /> New ticket</button>
+                  <button type="button" onClick={() => navigate('new')} disabled={!ticketRepositories.length} title={!ticketRepositories.length ? 'Connect a GitHub repository first' : undefined} className="inline-flex items-center gap-2 rounded-xl bg-[#171a1c] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#2b3033] border-0 cursor-pointer disabled:cursor-not-allowed disabled:opacity-45"><Plus size={14} />{ticketRepositories.length ? 'New ticket' : 'Connect a repo first'}</button>
                 </div>
               </div>
+
+              {githubSetupMessage && <div role="alert" className="flex flex-col gap-3 rounded-2xl border border-[#dfe3e5] bg-[#f7f8f8] p-4 sm:flex-row sm:items-center sm:justify-between"><p className="m-0 text-xs leading-relaxed text-[#42494d]">{githubSetupMessage.message}</p><button type="button" onClick={() => void retryGithubSetup()} className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-[#171a1c] px-3.5 py-2.5 text-xs font-semibold text-white border-0 cursor-pointer">{githubSetupMessage.action === 'manage' ? 'Manage access' : githubSetupMessage.action === 'refresh' ? 'Refresh repositories' : 'Try again'} <ArrowRight size={13} /></button></div>}
+
+              {githubSetupGuide && !githubSetupGuide.hasRepository && !githubSetupGuide.skipped && <section className="rounded-2xl border border-[#dfe3e5] bg-white p-5 shadow-[0_4px_18px_rgba(30,38,42,.04)] sm:p-6">
+                <div className="flex flex-wrap items-start justify-between gap-3"><div><div className="mb-2 inline-flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[.14em] text-[#7c8589]"><span className="h-2 w-2 rounded-full bg-[#171a1c]" /> Quick setup</div><h2 className="m-0 text-xl font-semibold tracking-[-.035em] text-[#171a1c]">Connect GitHub to start a fix</h2><p className="mt-1.5 max-w-2xl text-xs leading-relaxed text-[#687175]">Five short steps. Your setup is saved automatically from your GitHub connection and repository settings.</p></div><button type="button" onClick={() => void skipGithubSetup()} disabled={skippingSetup} className="rounded-xl border border-[#dfe3e5] bg-white px-3.5 py-2.5 text-xs font-medium text-[#515a5e] cursor-pointer disabled:opacity-50">{skippingSetup ? 'Saving…' : 'Skip for now'}</button></div>
+                <div className="mt-5 grid gap-2.5 lg:grid-cols-5">
+                  {[
+                    { n: '01', title: 'Sign in to GitHub', done: githubSetupGuide.hasInstallation, copy: 'Use your account or create one on GitHub.' },
+                    { n: '02', title: 'Install the app', done: githubSetupGuide.hasInstallation, copy: 'Choose your account, then “Only select repositories”.' },
+                    { n: '03', title: 'Choose a repository', done: githubSetupGuide.hasRepository, copy: githubSetupGuide.hasInstallation ? 'Select allowed repos or paste a repo URL below.' : 'The app lists only repositories you allow.' },
+                    { n: '04', title: 'Check commands', done: githubSetupGuide.commandsReady, copy: 'We detect the default branch and prefill build and test commands.' },
+                    { n: '05', title: 'Create a ticket', done: githubSetupGuide.firstTicketCreated, copy: 'Describe the small change you want reviewed.' },
+                  ].map((step) => <div key={step.n} className="rounded-xl bg-[#f7f8f8] p-3"><div className="flex items-center gap-2"><span className="grid h-6 w-6 place-items-center rounded-lg bg-white text-[9px] font-semibold text-[#4c5559]">{step.done ? <Check size={13} className="text-emerald-600" /> : step.n}</span><span className="text-[11px] font-semibold text-[#252b2e]">{step.title}</span></div><p className="mb-0 mt-2 text-[10px] leading-relaxed text-[#747d81]">{step.copy}</p></div>)}
+                </div>
+                <div className="mt-4 flex flex-wrap items-center gap-2">
+                  {!githubSetupGuide.hasInstallation && <><a href="https://github.com/login" target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 rounded-xl border border-[#dfe3e5] bg-white px-3.5 py-2.5 text-xs font-medium text-[#42494d] no-underline"><Github size={14} /> Sign in to GitHub</a><a href="https://github.com/signup" target="_blank" rel="noreferrer" className="text-xs font-medium text-[#596266] underline underline-offset-2">Create a GitHub account</a><button type="button" onClick={() => void connectGithub()} className="inline-flex items-center gap-2 rounded-xl bg-[#171a1c] px-3.5 py-2.5 text-xs font-semibold text-white border-0 cursor-pointer">Install on GitHub <ArrowRight size={13} /></button></>}
+                  {githubSetupGuide.hasInstallation && <><span className="inline-flex items-center gap-1.5 rounded-full bg-[#eef0f1] px-3 py-2 text-[10px] font-medium text-[#42494d]"><Check size={12} /> Connected to {githubSetupGuide.installationAccount}</span><button type="button" onClick={() => void refreshGithubRepos()} disabled={refreshingRepos} className="inline-flex items-center gap-2 rounded-xl border border-[#dfe3e5] bg-white px-3.5 py-2.5 text-xs font-semibold text-[#42494d] cursor-pointer disabled:opacity-50"><RefreshCw size={13} className={refreshingRepos ? 'animate-spin' : ''} />{refreshingRepos ? 'Refreshing…' : 'Refresh repos'}</button><button type="button" onClick={() => void manageGithubAccess()} className="inline-flex items-center gap-1.5 rounded-xl border border-[#dfe3e5] bg-white px-3.5 py-2.5 text-xs font-semibold text-[#42494d] cursor-pointer">Manage access <ExternalLink size={12} /></button></>}
+                  {githubSetupGuide.hasRepository && <><button type="button" onClick={() => navigate('profile')} className="rounded-xl border border-[#dfe3e5] bg-white px-3.5 py-2.5 text-xs font-semibold text-[#42494d] cursor-pointer">Review build &amp; test commands</button><button type="button" onClick={() => navigate('new')} className="inline-flex items-center gap-2 rounded-xl bg-[#171a1c] px-3.5 py-2.5 text-xs font-semibold text-white border-0 cursor-pointer"><Plus size={13} /> Create your first ticket</button></>}
+                </div>
+                {githubSetupGuide.hasInstallation && !githubSetupGuide.hasRepository && <form onSubmit={addRepository} className="mt-4 rounded-xl border border-[#e5e8e9] bg-[#f7f8f8] p-3.5"><label htmlFor="setup-repository-url" className="mb-2 block text-[11px] font-semibold text-[#30383b]">Add a repository URL</label><div className="flex flex-col gap-2 sm:flex-row"><input id="setup-repository-url" type="url" value={repoUrl} onChange={(event) => setRepoUrl(event.target.value)} placeholder="https://github.com/owner/repo" required className="h-10 min-w-0 flex-1 rounded-xl border border-[#dfe3e5] bg-white px-3 text-xs outline-none focus:border-[#171a1c]" /><button type="submit" disabled={addingRepository || !repoUrl.trim()} className="rounded-xl bg-[#171a1c] px-4 py-2.5 text-xs font-semibold text-white border-0 cursor-pointer disabled:opacity-50">{addingRepository ? 'Checking access…' : 'Check and add'}</button></div>{repoAddMessage && <p role="status" className="mb-0 mt-2 text-[11px] leading-relaxed text-[#515a5e]">{repoAddMessage} {repoAccessUrl && <a href={repoAccessUrl} target="_blank" rel="noreferrer" className="font-semibold text-[#171a1c] underline underline-offset-2">Give access on GitHub</a>}</p>}</form>}
+                <div className="mt-4 rounded-xl border border-[#e5e8e9] bg-white p-3 text-[10px] leading-relaxed text-[#747d81]"><strong className="text-[#42494d]">Access requested:</strong> read and write repository code and pull requests, only for repositories you select. Fixwell works on a new branch; it never pushes to your default branch or merges. You can remove access any time from <button type="button" onClick={() => void manageGithubAccess()} className="border-0 bg-transparent p-0 font-semibold text-[#171a1c] underline underline-offset-2 cursor-pointer">GitHub App settings</button>.</div>
+              </section>}
+
+              {githubSetupGuide && githubSetupGuide.skipped && !githubSetupGuide.hasRepository && <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#e5e8e9] bg-[#f7f8f8] px-4 py-3"><div><div className="text-xs font-semibold text-[#30383b]">GitHub setup is still waiting</div><p className="mb-0 mt-1 text-[10px] text-[#747d81]">Connect one allowed repository to create tickets.</p></div><button type="button" onClick={() => void connectGithub()} className="rounded-xl bg-[#171a1c] px-3.5 py-2.5 text-xs font-semibold text-white border-0 cursor-pointer">Continue setup <ArrowRight size={13} className="ml-1 inline" /></button></div>}
+
+              {githubSetupGuide?.hasRepository && !githubSetupGuide.firstTicketCreated && <section className="rounded-2xl border border-[#dfe3e5] bg-[#f7f8f8] p-4 sm:p-5"><div className="flex flex-wrap items-center justify-between gap-3"><div><div className="text-[10px] font-semibold uppercase tracking-[.13em] text-[#7d878b]">GitHub setup · repository ready</div><h2 className="mb-0 mt-1 text-base font-semibold text-[#202629]">Your repository is connected</h2><p className="mb-0 mt-1 text-xs text-[#687175]">Default branch and starter commands are saved. Review them if this repo uses different scripts.</p></div><button type="button" onClick={() => navigate('new')} className="inline-flex items-center gap-2 rounded-xl bg-[#171a1c] px-3.5 py-2.5 text-xs font-semibold text-white border-0 cursor-pointer"><Plus size={13} /> Create your first ticket</button></div><div className="mt-3 flex flex-wrap gap-2">{githubSetupGuide.repositories.slice(0, 3).map((repository) => <span key={repository.id} className="rounded-lg border border-[#e1e5e6] bg-white px-3 py-2 text-[10px] text-[#596266]"><strong className="text-[#252b2e]">{repository.name}</strong> · {repository.defaultBranch} · {repository.buildCommand} · {repository.testCommand}</span>)}<button type="button" onClick={() => navigate('profile')} className="rounded-lg border border-[#dfe3e5] bg-white px-3 py-2 text-[10px] font-semibold text-[#42494d] cursor-pointer">Edit commands</button></div></section>}
 
               <div className="grid grid-cols-2 xl:grid-cols-4 gap-3">
                 {[
@@ -1038,11 +1115,12 @@ export function App() {
               <div className="mb-7"><div className="flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[.14em] text-[#8b9295] mb-2"><span className="w-2 h-2 rounded-full bg-[#171a1c]" /> New request</div><h1 className="text-[28px] sm:text-[36px] font-semibold tracking-[-.045em] text-[#171a1c]">What should we <span className="text-[#171a1c]">fix?</span></h1><p className="mt-2 text-sm text-[#687175]">Give the agent the context it needs. If anything is unclear, it will ask before editing.</p></div>
               <div className="grid lg:grid-cols-[minmax(0,1.45fr)_minmax(250px,.8fr)] gap-5 items-start">
                 <form onSubmit={handleCreateTicket} className="rounded-2xl border border-[#dfe3e5] bg-[#ffffff] p-5 sm:p-7 shadow-[0_4px_18px_rgba(30,38,42,.04)]">
+                  {!ticketRepositories.length && <div className="mb-5 rounded-xl border border-[#dfe3e5] bg-[#f1f2f3] p-4"><div className="text-xs font-semibold text-[#252b2e]">Connect a GitHub repository first</div><p className="mb-3 mt-1 text-[11px] leading-relaxed text-[#687175]">Tickets can only run against a repository you allowed in the GitHub App. Your local demo repositories are not available for new tickets.</p><button type="button" onClick={() => navigate('board')} className="rounded-xl bg-[#171a1c] px-3.5 py-2.5 text-xs font-semibold text-white border-0 cursor-pointer">Set up GitHub <ArrowRight size={13} className="ml-1 inline" /></button></div>}
                   {formError && <div className="mb-5 p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800">{formError}</div>}
                   <div className="mb-5"><label className="block text-xs font-semibold text-[#252b2e] mb-2">Ticket title <span className="text-[#171a1c]">*</span></label><input value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} placeholder="e.g. Update the footer copyright year" className="w-full h-12 px-4 rounded-xl border border-[#e4e7e8] bg-[#f7f8f8] text-sm text-[#171a1c] placeholder:text-[#9aa1a4] focus:outline-none focus:border-[#171a1c] focus:bg-white transition-colors" /><div className="mt-1.5 text-[10px] text-[#8b9295]">A short, specific summary works best.</div></div>
                   <div className="mb-5"><label className="block text-xs font-semibold text-[#252b2e] mb-2">What needs changing? <span className="text-[#171a1c]">*</span></label><textarea value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} placeholder="Describe the current behavior and the result you expect…" rows={6} className="w-full p-4 rounded-xl border border-[#e4e7e8] bg-[#f7f8f8] text-sm leading-relaxed text-[#171a1c] placeholder:text-[#9aa1a4] focus:outline-none focus:border-[#171a1c] focus:bg-white transition-colors resize-y" /><div className="mt-1.5 flex flex-col gap-1 text-[10px] text-[#8b9295] sm:flex-row sm:justify-between"><span>Include the page or component if you know it.</span><span>{form.description.length} characters</span></div></div>
                 <div className="mb-6"><label htmlFor="ticket-repository" className="block text-xs font-semibold text-[#252b2e] mb-2">Repository</label><div className="relative"><GitBranch size={15} className="absolute left-4 top-1/2 -translate-y-1/2 text-[#778185] pointer-events-none" /><select id="ticket-repository" required value={form.repositoryId} onChange={(e) => setForm({ ...form, repositoryId: e.target.value })} className="w-full h-12 pl-11 pr-4 rounded-xl border border-[#e4e7e8] bg-[#f7f8f8] text-sm text-[#252b2e] focus:outline-none focus:border-[#171a1c] focus:bg-white"><option value="" disabled>{ticketRepositories.length ? 'Select a GitHub repository' : 'No GitHub repositories connected'}</option>{ticketRepositories.map((repository) => <option key={repository.id} value={repository.id}>{repository.name}</option>)}</select></div><div className="mt-1.5 text-[10px] text-[#8b9295]">{ticketRepositories.length ? 'Choose one of your allowed GitHub repositories. This selection is fixed once a run starts.' : 'Connect GitHub and allow at least one repository in Profile to create a ticket.'}</div></div>
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-t border-[#efe4de] pt-5"><span className="inline-flex items-center gap-2 text-[11px] text-[#687175]"><ShieldCheck size={15} className="text-emerald-600" /> Runs in a fresh, secret-free container</span><button type="submit" className="inline-flex items-center justify-center gap-2 h-11 px-5 rounded-xl bg-[#171a1c] hover:bg-[#303438] text-white text-xs font-semibold border-0 cursor-pointer transition-colors shadow-[0_3px_8px_rgba(23,26,28,.16)]">Create ticket <ArrowRight size={14} /></button></div>
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-t border-[#efe4de] pt-5"><span className="inline-flex items-center gap-2 text-[11px] text-[#687175]"><ShieldCheck size={15} className="text-emerald-600" /> Runs in a fresh, secret-free container</span><button type="submit" disabled={!ticketRepositories.length} className="inline-flex items-center justify-center gap-2 h-11 px-5 rounded-xl bg-[#171a1c] hover:bg-[#303438] text-white text-xs font-semibold border-0 cursor-pointer transition-colors shadow-[0_3px_8px_rgba(23,26,28,.16)] disabled:cursor-not-allowed disabled:opacity-45">Create ticket <ArrowRight size={14} /></button></div>
                 </form>
                 <aside className="rounded-2xl border border-[#dfe3e5] bg-[#f1f2f3] p-5 sm:p-6">
                   <div className="flex items-center gap-2.5 mb-4"><span className="grid h-8 w-8 place-items-center rounded-xl bg-white text-[#171a1c] border border-[#dfe3e5]"><Sparkles size={15} /></span><div><div className="text-xs font-semibold text-[#252b2e]">What happens next</div><div className="text-[10px] text-[#8b9295]">A careful, reviewable run</div></div></div>

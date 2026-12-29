@@ -126,6 +126,14 @@ class UserPreferences(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, onupdate=now_utc)
 
 
+class GithubSetupPreference(Base):
+    __tablename__ = "github_setup_preferences"
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    skipped: Mapped[bool] = mapped_column(Boolean, default=False)
+    organization_pending: Mapped[bool] = mapped_column(Boolean, default=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, onupdate=now_utc)
+
+
 class GithubInstallation(Base):
     __tablename__ = "github_installations"
     id: Mapped[int] = mapped_column(primary_key=True)

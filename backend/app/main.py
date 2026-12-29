@@ -23,8 +23,9 @@ from .config import (COOKIE_SAMESITE, COOKIE_SECURE, FRONTEND_URL, GITHUB_CALLBA
                      SESSION_DAYS, SANDBOX_PROVIDER, RUN_WORKER, JWT_SECRET, JWT_ISSUER,
                      AUTH_RATE_LIMIT_PER_MINUTE)
 from .db import Base, SessionLocal, engine
-from .models import (GithubInstallation, OAuthState, PullRequest, QueueJob, Repository, Run,
-                     Step, Ticket, User, UserPreferences, UserSession, now_utc)
+from .models import (GithubInstallation, GithubSetupPreference, OAuthState, PullRequest,
+                     QueueJob, Repository, Run, Step, Ticket, User, UserPreferences,
+                     UserSession, now_utc)
 from .schemas import (LoginCreate, PasswordChange, ProfileUpdate, ReplyCreate,
                       RepositoryAdd, RepositoryUpdate, SignupCreate, TicketCreate,
                       AgentPreferencesUpdate)
@@ -511,9 +512,9 @@ async def add_repository(payload: RepositoryAdd, user: User = Depends(require_us
 
 def github_ready():
     if not (GITHUB_APP_ID and GITHUB_APP_SLUG and GITHUB_APP_CLIENT_ID and GITHUB_APP_CLIENT_SECRET):
-        raise HTTPException(status_code=503, detail="Configure GITHUB_APP_ID, GITHUB_APP_SLUG, GITHUB_APP_CLIENT_ID, GITHUB_APP_CLIENT_SECRET, and GITHUB_APP_PRIVATE_KEY in .env first.")
+        raise HTTPException(status_code=503, detail="GitHub setup is temporarily unavailable. Please try again later or contact your workspace administrator.")
     if not github_private_key_configured():
-        raise HTTPException(status_code=503, detail="GITHUB_APP_PRIVATE_KEY must contain the complete PEM text from the GitHub App .pem download, including its BEGIN and END lines. Do not enter the file path or client secret.")
+        raise HTTPException(status_code=503, detail="GitHub setup is temporarily unavailable. Please try again later or contact your workspace administrator.")
 
 
 @app.get("/api/github/connect")
@@ -521,6 +522,12 @@ def github_connect(user: User = Depends(require_user), db: Session = Depends(get
     github_ready(); state = secrets.token_urlsafe(32)
     if not GITHUB_SETUP_URL or not GITHUB_CALLBACK_URL or not FRONTEND_URL:
         raise HTTPException(status_code=503, detail="Set GITHUB_SETUP_URL, GITHUB_CALLBACK_URL, and FRONTEND_URL in .env.")
+    preference = db.get(GithubSetupPreference, user.id)
+    if not preference:
+        preference = GithubSetupPreference(user_id=user.id)
+        db.add(preference)
+    preference.organization_pending = False
+    preference.skipped = False
     db.add(OAuthState(state_hash=hash_text(state), user_id=user.id, expires_at=now_utc()+timedelta(minutes=15))); db.commit()
     # Start with GitHub user authorization so a previously installed App can
     # reconnect without sending the user to its already-installed settings page.
@@ -529,9 +536,22 @@ def github_connect(user: User = Depends(require_user), db: Session = Depends(get
 
 
 @app.get("/api/github/setup-callback")
-async def github_setup_callback(installation_id: int, state: str, db: Session = Depends(get_db)):
-    item = db.scalar(select(OAuthState).where(OAuthState.state_hash == hash_text(state), OAuthState.expires_at > now_utc()))
-    if not item: return Response("This GitHub connection expired. Return to Fixwell and try again.", status_code=400)
+async def github_setup_callback(installation_id: int | None = None, state: str | None = None,
+                                setup_action: str | None = None, db: Session = Depends(get_db)):
+    if state and setup_action and setup_action.casefold() in {"request", "requested"}:
+        item = db.scalar(select(OAuthState).where(OAuthState.state_hash == hash_text(state), OAuthState.expires_at > now_utc()))
+        if not item:
+            return Response(status_code=302, headers={"Location": f"{FRONTEND_URL}/?github=expired"})
+        preference = db.get(GithubSetupPreference, item.user_id) or GithubSetupPreference(user_id=item.user_id)
+        preference.organization_pending = True
+        preference.skipped = False
+        db.add(preference); db.commit()
+        return Response(status_code=302, headers={"Location": f"{FRONTEND_URL}/?github=pending"})
+    if setup_action and setup_action.casefold() in {"cancel", "cancelled", "canceled"}:
+        return Response(status_code=302, headers={"Location": f"{FRONTEND_URL}/?github=cancelled"})
+    item = db.scalar(select(OAuthState).where(OAuthState.state_hash == hash_text(state), OAuthState.expires_at > now_utc())) if state else None
+    if not item or installation_id is None:
+        return Response(status_code=302, headers={"Location": f"{FRONTEND_URL}/?github=cancelled" if item else f"{FRONTEND_URL}/?github=expired"})
     item.installation_id = installation_id; db.commit()
     return Response(status_code=302, headers={"Location": f"https://github.com/login/oauth/authorize?{urlencode({'client_id': GITHUB_APP_CLIENT_ID, 'state': state, 'redirect_uri': GITHUB_CALLBACK_URL})}"})
 
@@ -605,10 +625,15 @@ async def sync_user_repositories(user: User, installation_id: int, db: Session) 
 
 
 @app.get("/api/github/callback")
-async def github_callback(code: str, state: str, db: Session = Depends(get_db)):
+async def github_callback(code: str | None = None, state: str | None = None, error: str | None = None,
+                          db: Session = Depends(get_db)):
     github_ready()
-    oauth = db.scalar(select(OAuthState).where(OAuthState.state_hash == hash_text(state), OAuthState.expires_at > now_utc()))
-    if not oauth: raise HTTPException(status_code=400, detail="GitHub connection state is missing or expired. Return to Fixwell and try again.")
+    oauth = db.scalar(select(OAuthState).where(OAuthState.state_hash == hash_text(state), OAuthState.expires_at > now_utc())) if state else None
+    if not oauth:
+        return Response(status_code=302, headers={"Location": f"{FRONTEND_URL}/?github=expired"})
+    if error or not code:
+        db.delete(oauth); db.commit()
+        return Response(status_code=302, headers={"Location": f"{FRONTEND_URL}/?github=cancelled"})
     async with httpx.AsyncClient(timeout=30) as client:
         exchange = await client.post("https://github.com/login/oauth/access_token", headers={"Accept": "application/json"}, data={"client_id": GITHUB_APP_CLIENT_ID, "client_secret": GITHUB_APP_CLIENT_SECRET, "code": code, "redirect_uri": GITHUB_CALLBACK_URL})
         exchange.raise_for_status(); access_token = exchange.json().get("access_token")
@@ -626,7 +651,11 @@ async def github_callback(code: str, state: str, db: Session = Depends(get_db)):
             page += 1
     if oauth.installation_id:
         match = next((x for x in installation_items if int(x["id"]) == oauth.installation_id), None)
-        if not match: raise HTTPException(status_code=403, detail="That GitHub installation is not available to the authorized GitHub account.")
+        if not match:
+            preference = db.get(GithubSetupPreference, oauth.user_id) or GithubSetupPreference(user_id=oauth.user_id)
+            preference.organization_pending = True
+            db.add(preference); db.commit()
+            return Response(status_code=302, headers={"Location": f"{FRONTEND_URL}/?github=pending"})
     else:
         match = next((x for x in installation_items if str(x.get("app_id", "")) == str(GITHUB_APP_ID) or str(x.get("app_slug", "")).casefold() == GITHUB_APP_SLUG.casefold()), None)
         if not match:
@@ -639,12 +668,17 @@ async def github_callback(code: str, state: str, db: Session = Depends(get_db)):
     existing = db.scalar(select(GithubInstallation).where(GithubInstallation.user_id == user.id))
     if existing: existing.installation_id = int(match["id"]); existing.account_login = match["account"]["login"]; existing.account_type = match["account"]["type"]
     else: db.add(GithubInstallation(user_id=user.id, installation_id=int(match["id"]), account_login=match["account"]["login"], account_type=match["account"]["type"]))
+    preference = db.get(GithubSetupPreference, user.id)
+    if preference:
+        preference.organization_pending = False
+        preference.skipped = False
     db.query(OAuthState).filter(OAuthState.user_id == user.id).delete(); db.commit()
     try:
-        await sync_user_repositories(user, int(match["id"]), db)
+        connected_repositories = await sync_user_repositories(user, int(match["id"]), db)
     except Exception:
         return Response(status_code=302, headers={"Location": f"{FRONTEND_URL}/?github=connected&sync=failed"})
-    return Response(status_code=302, headers={"Location": f"{FRONTEND_URL}/?github=connected&sync=ok"})
+    suffix = "empty" if not connected_repositories else "connected"
+    return Response(status_code=302, headers={"Location": f"{FRONTEND_URL}/?github={suffix}&sync=ok"})
 
 
 @app.post("/api/github/refresh")
@@ -671,6 +705,62 @@ def github_manage(user: User = Depends(require_user), db: Session = Depends(get_
     else:
         url = f"https://github.com/settings/installations/{installation.installation_id}"
     return {"url": url}
+
+
+def github_setup_guide_json(user: User, db: Session):
+    installation = db.scalar(select(GithubInstallation).where(GithubInstallation.user_id == user.id))
+    repositories = db.scalars(select(Repository).where(
+        Repository.user_id == user.id,
+        Repository.github_url.is_not(None),
+        Repository.is_available.is_(True),
+    ).order_by(Repository.name)).all()
+    first_ticket_count = db.scalar(select(func.count(Ticket.id)).join(
+        Repository, Ticket.repository_id == Repository.id,
+    ).where(Ticket.user_id == user.id, Repository.user_id == user.id, Repository.github_url.is_not(None))) or 0
+    preference = db.get(GithubSetupPreference, user.id)
+    has_repositories = bool(repositories)
+    commands_ready = has_repositories and all(
+        repo.default_branch.strip() and repo.build_command.strip() and repo.test_command.strip()
+        for repo in repositories
+    )
+    return {
+        "hasInstallation": installation is not None,
+        "installationAccount": installation.account_login if installation else None,
+        "repositories": [repository_json(repo) for repo in repositories],
+        "repositoryCount": len(repositories),
+        "hasRepository": has_repositories,
+        "commandsReady": bool(commands_ready),
+        "firstTicketCreated": bool(first_ticket_count),
+        "firstTicketCount": int(first_ticket_count),
+        "skipped": bool(preference.skipped) if preference else False,
+        "organizationPending": bool(preference.organization_pending) if preference else False,
+        "githubAppAvailable": bool(GITHUB_APP_ID and GITHUB_APP_SLUG and GITHUB_APP_CLIENT_ID
+                                   and GITHUB_APP_CLIENT_SECRET and github_private_key_configured()
+                                   and GITHUB_SETUP_URL and GITHUB_CALLBACK_URL),
+        "installUrl": f"https://github.com/apps/{GITHUB_APP_SLUG}/installations/new" if GITHUB_APP_SLUG else None,
+        "manageUrl": installation_settings_url(installation) if installation else None,
+    }
+
+
+@app.get("/api/github/setup-guide")
+def get_github_setup_guide(user: User = Depends(require_user), db: Session = Depends(get_db)):
+    return github_setup_guide_json(user, db)
+
+
+@app.post("/api/github/setup-guide/skip")
+def skip_github_setup(user: User = Depends(require_user), db: Session = Depends(get_db)):
+    existing_repo = db.scalar(select(Repository.id).where(
+        Repository.user_id == user.id, Repository.github_url.is_not(None), Repository.is_available.is_(True)
+    ).limit(1))
+    if existing_repo:
+        raise HTTPException(status_code=409, detail="A GitHub repository is already connected. Continue with your first ticket.")
+    preference = db.get(GithubSetupPreference, user.id)
+    if not preference:
+        preference = GithubSetupPreference(user_id=user.id)
+        db.add(preference)
+    preference.skipped = True
+    db.commit()
+    return github_setup_guide_json(user, db)
 
 
 @app.post("/api/github/disconnect")
