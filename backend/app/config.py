@@ -11,10 +11,17 @@ def normalize_database_url(value: str) -> str:
 
 
 DATABASE_URL = normalize_database_url(os.getenv("DATABASE_URL", "postgresql+psycopg://fixwell:fixwell@db:5432/fixwell"))
-LLM_API_KEY = os.getenv("LLM_API_KEY", "")
-LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://openrouter.ai/api/v1")
-LLM_PROVIDER = os.getenv("LLM_PROVIDER", "openrouter")
-LLM_MODEL = os.getenv("LLM_MODEL", "")
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "openrouter").strip().lower()
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "")
+if LLM_PROVIDER == "groq":
+    LLM_API_KEY = GROQ_API_KEY or os.getenv("LLM_API_KEY", "")
+    LLM_BASE_URL = "https://api.groq.com/openai/v1"
+    LLM_MODEL = GROQ_MODEL or os.getenv("LLM_MODEL", "")
+else:
+    LLM_API_KEY = os.getenv("LLM_API_KEY", "")
+    LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://openrouter.ai/api/v1")
+    LLM_MODEL = os.getenv("LLM_MODEL", "")
 LLM_FALLBACK = os.getenv("LLM_FALLBACK", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "")

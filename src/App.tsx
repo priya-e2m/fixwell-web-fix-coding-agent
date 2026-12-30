@@ -78,7 +78,7 @@ type Repository = {
 }
 
 type Account = { id: number; name: string; email: string; githubConnected: boolean; githubAccount?: string | null }
-type ServiceStatus = { model: string; modelConfigured: boolean; githubConfigured: boolean; sandboxProvider: string }
+type ServiceStatus = { provider: string; model: string; modelConfigured: boolean; githubConfigured: boolean; sandboxProvider: string }
 type AgentRules = { maxFixAttempts: number }
 type UsageTotals = { costUsd: number | null; tokens: number | null }
 type UsageData = { hasData: boolean; today: UsageTotals; successRatePercent: number | null; successfulRuns: number; finishedRuns: number; averageDurationSeconds: number | null; averageFixToPrSeconds: number | null; topFailureReasons: { reason: string; count: number }[]; modelUsed: string | null; fallbackTakeovers: number | null; pullRequests: { number: number; title: string; url: string; createdAt: string | null; ticketCode: string; ticketTitle: string; repository: string }[] }
@@ -1017,7 +1017,7 @@ export function App() {
                   <p className="text-sm text-[#7c726d] mt-1">Here’s what moved while you were away.</p>
                 </div>
                 <div className="flex gap-2">
-                  <span className="inline-flex items-center gap-2 rounded-full border border-[#e7e4e1] bg-white px-3 py-2 text-xs text-[#4d514f]"><span className={`w-2 h-2 rounded-full ${serviceStatus?.modelConfigured ? 'bg-emerald-500' : 'bg-[#9aa1a4]'}`} />{serviceStatus?.modelConfigured ? `${serviceStatus.model} ready` : 'Add Gemini API key'}</span>
+                  <span className="inline-flex items-center gap-2 rounded-full border border-[#e7e4e1] bg-white px-3 py-2 text-xs text-[#4d514f]"><span className={`w-2 h-2 rounded-full ${serviceStatus?.modelConfigured ? 'bg-emerald-500' : 'bg-[#9aa1a4]'}`} />{serviceStatus?.modelConfigured ? `${serviceStatus.provider}/${serviceStatus.model} ready` : `Configure ${serviceStatus?.provider || 'primary'} model`}</span>
                   <button type="button" onClick={() => navigate('new')} disabled={!ticketRepositories.length} title={!ticketRepositories.length ? 'Connect a GitHub repository first' : undefined} className="inline-flex items-center gap-2 rounded-xl bg-[#171a1c] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#2b3033] border-0 cursor-pointer disabled:cursor-not-allowed disabled:opacity-45"><Plus size={14} />{ticketRepositories.length ? 'New ticket' : 'Connect a repo first'}</button>
                 </div>
               </div>
