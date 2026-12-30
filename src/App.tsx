@@ -64,6 +64,7 @@ type Ticket = {
   asker?: string
   prUrl?: string
   runId?: number | null
+  error?: string | null
   steps: StepLog[]
 }
 
@@ -120,6 +121,54 @@ const STATUS_BADGE: Record<Status, string> = {
   'Needs input': 'bg-[#eef0f1] text-[#42494d]',
   'PR opened': 'bg-emerald-50 text-emerald-700',
   Failed: 'bg-rose-50 text-rose-700',
+}
+
+function safeTechnicalDetails(value: string) {
+  return value
+    .replace(/\b(api[_ -]?key|authorization|bearer|token|private[_ -]?key)\b\s*[:=]\s*[^\s,;]+/gi, '$1=[REDACTED]')
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '[REDACTED PRIVATE KEY]')
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b/g, '[REDACTED]')
+}
+
+function explainFailure(ticket: Ticket) {
+  const failedStep = [...ticket.steps].reverse().find((step) => step.status === 'failed')
+  const technical = safeTechnicalDetails([ticket.error, failedStep?.detail].filter(Boolean).join('\n\n') || 'No error details were recorded.')
+  const text = technical.toLowerCase()
+  if (text.includes('no_tool_call') || text.includes('stopped without completing') || text.includes('returned a message without finishing')) {
+    return {
+      happened: 'The AI model stopped without completing the task. Retry, or make the ticket more specific, for example by naming the file and the exact change.',
+      reason: 'The model returned text instead of calling an available agent tool, even after the agent asked it to continue with a tool.',
+      next: 'Retry, or make the ticket more specific, for example by naming the file and the exact change.',
+    }
+  }
+  if (text.includes('429') || text.includes('rate limit') || text.includes('quota')) {
+    return { happened: 'A model provider rate limit stopped this run.', reason: technical, next: 'Wait for the provider limit to reset, or configure a provider with available quota, then retry.' }
+  }
+  if (text.includes('401') || text.includes('invalid api key') || text.includes('authentication failed') || text.includes('unauthorized')) {
+    return { happened: 'The model provider rejected its credentials.', reason: technical, next: 'Check the API key and provider access in the backend environment, then retry.' }
+  }
+  if (text.includes('model unavailable') || text.includes('model not found') || text.includes('unknown model') || (text.includes('http 404') && (text.includes('model') || text.includes('provider')))) {
+    return { happened: 'The configured AI model is unavailable.', reason: technical, next: 'Check the model ID and provider configuration, then retry.' }
+  }
+  if (ticket.buildStatus === 'Failed' || /\brun_build\b/.test(text) || (failedStep?.label === 'run_build')) {
+    return { happened: 'The repository build did not pass, so no pull request was opened.', reason: technical, next: 'Check the build output and repository build command, fix the reported issue, then retry.' }
+  }
+  if (ticket.tests.toLowerCase() === 'failed' || /\brun_tests\b/.test(text) || failedStep?.label === 'run_tests') {
+    return { happened: 'The repository tests did not pass, so no pull request was opened.', reason: technical, next: 'Check the test output and repository test command, fix the reported issue, then retry.' }
+  }
+  if (text.includes('cost limit') || text.includes('maximum cost') || text.includes('cost cap')) {
+    return { happened: 'The run reached its configured cost limit and stopped.', reason: technical, next: 'Review the run cost and configured limit before retrying.' }
+  }
+  if (text.includes('tool-call limit') || text.includes('step limit') || text.includes('maximum steps') || text.includes('tool call limit')) {
+    return { happened: 'The agent reached its step limit before it could finish.', reason: technical, next: 'Retry with a smaller, more specific change so the agent can complete it within the step limit.' }
+  }
+  if ((text.includes('github') || text.includes('installation')) && (text.includes('403') || text.includes('access') || text.includes('permission') || text.includes('denied') || text.includes('not allowed'))) {
+    return { happened: 'GitHub denied access to this repository or pull request.', reason: technical, next: 'Check that the repository is selected in the GitHub App installation and that the app can write code and pull requests, then refresh access and retry.' }
+  }
+  if (text.includes('400') || text.includes('invalid_request') || text.includes('rejected the request')) {
+    return { happened: 'The model provider rejected the request.', reason: technical, next: 'Check the configured model and its tool-calling support, then retry.' }
+  }
+  return { happened: 'The run stopped before it could complete.', reason: 'The cause is unknown from the available run details.', next: 'Review the technical details and retry. If it happens again, make the ticket more specific.' }
 }
 
 function BrandLogo({ onClick }: { onClick?: () => void }) {
@@ -1241,6 +1290,28 @@ export function App() {
                     ))
                   )}
                 </div>
+
+                {selected.status === 'Failed' && (() => {
+                  const failure = explainFailure(selected)
+                  const technical = safeTechnicalDetails([selected.error, [...selected.steps].reverse().find((step) => step.status === 'failed')?.detail].filter(Boolean).join('\n\n') || 'No error details were recorded.')
+                  return <section aria-labelledby="run-failure-title" className="overflow-hidden rounded-2xl border border-[#d7dcde] bg-white shadow-[0_5px_18px_rgba(23,26,28,.05)]">
+                    <div className="border-b border-[#e3e6e8] bg-[#f1f2f3] px-4 py-3.5 sm:px-5">
+                      <h2 id="run-failure-title" className="m-0 text-sm font-semibold text-[#171a1c]">Run failed</h2>
+                      <p className="mt-1.5 text-xs leading-relaxed text-[#343b3f]">{failure.happened}</p>
+                    </div>
+                    <div className="space-y-3 p-4 sm:p-5">
+                      <p className="m-0 text-xs leading-relaxed text-[#687175]"><strong className="font-semibold text-[#30373a]">Likely reason: </strong>{failure.reason}</p>
+                      <p className="m-0 text-xs leading-relaxed text-[#687175]"><strong className="font-semibold text-[#30373a]">What to do: </strong>{failure.next}</p>
+                      <div className="flex flex-wrap items-center gap-3 pt-1">
+                        <button type="button" onClick={() => void handleRunTicket()} disabled={runningTicket || !apiConnected} className="inline-flex h-9 items-center gap-2 rounded-xl bg-[#171a1c] px-4 text-xs font-semibold text-white border-0 cursor-pointer hover:bg-[#303438] disabled:opacity-50"><RefreshCw size={13} className={runningTicket ? 'animate-spin' : ''} />{runningTicket ? 'Starting…' : 'Retry'}</button>
+                        <details className="min-w-0 flex-1 text-xs text-[#687175]">
+                          <summary className="w-fit cursor-pointer select-none rounded-lg px-2 py-2 font-medium hover:bg-[#f4f5f5]">Technical details</summary>
+                          <pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-[#e3e6e8] bg-[#f7f8f8] p-3 font-mono text-[10px] leading-relaxed text-[#42494d]">{technical}</pre>
+                        </details>
+                      </div>
+                    </div>
+                  </section>
+                })()}
 
                 {/* Needs-input review card */}
                 {selected.status === 'Needs input' && selected.asker && (

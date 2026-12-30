@@ -6,11 +6,33 @@ agent.py, so a failed provider request cannot replay a tool call.
 
 import asyncio
 import json
+import re
 import uuid
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 import httpx
+
+NO_TOOL_CALL_MESSAGE = (
+    "The AI model stopped without completing the task. Retry, or make the ticket more specific, "
+    "for example by naming the file and the exact change."
+)
+TOOL_RETRY_INSTRUCTION = (
+    "Your previous response did not call a tool. Continue this task by calling one permitted tool: "
+    "search, read_file, edit_file, run_build, run_tests, ask_question, or finish. "
+    "If you cannot continue safely, call ask_question. Do not answer in plain text."
+)
+
+
+def redact_secrets(text: str) -> str:
+    """Remove common credential forms before persisting provider or runner errors."""
+    redacted = re.sub(
+        r"(?i)(\b(?:api[_ -]?key|authorization|bearer|token|private[_ -]?key)\b['\"]?\s*[:=]\s*)(?:bearer\s+)?['\"]?[^\s,;}\"']+",
+        r"\1[REDACTED]", text,
+    )
+    redacted = re.sub(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", "[REDACTED PRIVATE KEY]", redacted, flags=re.S)
+    redacted = re.sub(r"\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b", "[REDACTED]", redacted)
+    return redacted
 
 
 @dataclass
@@ -95,7 +117,7 @@ class OpenAICompatibleProvider:
                 response = await asyncio.wait_for(client.post(
                     f"{self.base_url}/chat/completions",
                     headers={"Authorization": f"Bearer {self.api_key}"},
-                    json={"model": self.model, "messages": openai_compatible_history(messages), "tools": tools, "tool_choice": "auto"},
+                    json={"model": self.model, "messages": openai_compatible_history(messages), "tools": tools, "tool_choice": "required"},
                 ), timeout=60)
                 response.raise_for_status()
         except httpx.TimeoutException as error:
@@ -279,15 +301,19 @@ class GeminiProvider:
             system_instruction = self.system_instruction
             interaction_input = []
             for message in messages[self.history_cursor:]:
-                if message.get("role") != "tool":
-                    continue
-                call_id = str(message.get("tool_call_id", ""))
-                interaction_input.append({
-                    "type": "function_result",
-                    "call_id": call_id,
-                    "name": self.call_names.get(call_id, message.get("name", "unknown_tool")),
-                    "result": [{"type": "text", "text": str(message.get("content", ""))}],
-                })
+                if message.get("role") == "tool":
+                    call_id = str(message.get("tool_call_id", ""))
+                    interaction_input.append({
+                        "type": "function_result",
+                        "call_id": call_id,
+                        "name": self.call_names.get(call_id, message.get("name", "unknown_tool")),
+                        "result": [{"type": "text", "text": str(message.get("content", ""))}],
+                    })
+                elif message.get("role") == "user":
+                    interaction_input.append({
+                        "type": "user_input",
+                        "content": [{"type": "text", "text": str(message.get("content", ""))}],
+                    })
             self.interaction_history.extend(interaction_input)
         client = genai.Client(api_key=self.api_key)
         try:
@@ -298,6 +324,7 @@ class GeminiProvider:
                     store=False,
                     system_instruction=system_instruction,
                     tools=self._interaction_tools(tools),
+                    tool_choice="required",
                 ),
                 timeout=self.timeout_seconds,
             )
@@ -368,6 +395,50 @@ class ModelRouter:
         self.providers = [primary, *self.fallbacks]
         self.active_index = 0
         self.on_attempt = None
+
+    def advance_provider(self, reason: str) -> str | None:
+        """Move to the next configured provider without replaying a tool call."""
+        if self.active_index + 1 >= len(self.providers):
+            return None
+        previous = self.providers[self.active_index]
+        self.active_index += 1
+        current = self.providers[self.active_index]
+        return (f"Provider fallback: {previous.name}/{previous.model} {reason}. "
+                f"Continuing with {current.name}/{current.model} and the existing run history.")
+
+    async def complete_with_tool_call(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
+                                      on_response=None, max_plain_retries: int = 2) -> ModelReply:
+        """Keep asking for a tool after plain text, then fail over providers."""
+        plain_replies: dict[int, int] = {}
+        while True:
+            reply, switch_reason = await self.complete(messages, tools)
+            if on_response:
+                on_response(reply, switch_reason)
+            if reply.tool_calls:
+                return reply
+
+            assistant_message = {"role": "assistant", "content": reply.content, "tool_calls": []}
+            if reply.native_content is not None:
+                assistant_message["gemini_native_content"] = reply.native_content
+            messages.append(assistant_message)
+            messages.append({"role": "user", "content": TOOL_RETRY_INSTRUCTION})
+            provider_index = self.active_index
+            plain_replies[provider_index] = plain_replies.get(provider_index, 0) + 1
+            retries_used = plain_replies[provider_index] - 1
+            if retries_used < max_plain_retries:
+                continue
+
+            reason = self.advance_provider("repeatedly returned plain text without calling a tool")
+            if reason:
+                if on_response:
+                    on_response(None, reason)
+                continue
+            raise ProviderRequestError(
+                self.providers[provider_index].name,
+                self.providers[provider_index].model,
+                "no_tool_call",
+                NO_TOOL_CALL_MESSAGE,
+            )
 
     async def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> tuple[ModelReply, str | None]:
         failures: list[tuple[ModelProvider, ProviderRequestError, int]] = []
