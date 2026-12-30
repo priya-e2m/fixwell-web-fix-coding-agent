@@ -3,10 +3,13 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUpRight,
+  Activity,
   Check,
   CheckCircle2,
   Circle,
   Code2,
+  Clock3,
+  Coins,
   GitBranch,
   GitPullRequest,
   LockKeyhole,
@@ -78,6 +81,8 @@ type Repository = {
 type Account = { id: number; name: string; email: string; githubConnected: boolean; githubAccount?: string | null }
 type ServiceStatus = { model: string; modelConfigured: boolean; githubConfigured: boolean; sandboxProvider: string }
 type AgentRules = { maxFixAttempts: number; requestsPerMinute: number; authMode: string; sessionDays: number }
+type UsageTotals = { costUsd: number | null; tokens: number | null }
+type UsageData = { hasData: boolean; today: UsageTotals; last7Days: UsageTotals; successRatePercent: number | null; successfulRuns: number; finishedRuns: number; averageDurationSeconds: number | null; topFailureReasons: { reason: string; count: number }[]; modelUsed: string | null; fallbackTakeovers7d: number | null }
 type AuthSession = { authenticated: boolean; sessionExpired: boolean; user?: Account }
 type GithubSetupGuide = { hasInstallation: boolean; installationAccount: string | null; repositories: Repository[]; repositoryCount: number; hasRepository: boolean; commandsReady: boolean; firstTicketCreated: boolean; firstTicketCount: number; skipped: boolean; organizationPending: boolean; githubAppAvailable: boolean; installUrl: string | null; manageUrl: string | null }
 type SetupNotice = { message: string; action: 'connect' | 'manage' | 'refresh' }
@@ -130,6 +135,58 @@ function BrandLogo({ onClick }: { onClick?: () => void }) {
   )
 }
 
+function UsagePerformance({ usage, error }: { usage: UsageData | null; error: string }) {
+  const money = (value: number | null) => value === null ? 'Not available' : new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 4, maximumFractionDigits: 6 }).format(value)
+  const count = (value: number | null) => value === null ? 'Not available' : value.toLocaleString()
+  const duration = (value: number | null) => value === null ? 'Not available' : value < 60 ? `${value.toFixed(1)} sec` : `${Math.floor(value / 60)}m ${(value % 60).toFixed(0)}s`
+  const metric = (label: string, value: string, icon: React.ReactNode) => (
+    <div className="rounded-xl border border-[#e7e9e9] bg-white p-3">
+      <div className="flex items-center justify-between gap-2 text-[10px] text-[#737c80]"><span>{label}</span><span className="grid h-6 w-6 place-items-center rounded-lg bg-[#f1f2f3] text-[#42494d]">{icon}</span></div>
+      <div className="mt-2 break-words text-sm font-semibold tracking-[-0.02em] text-[#202629]">{value}</div>
+    </div>
+  )
+  return (
+    <section aria-label="Usage and performance" className="flex flex-col gap-3">
+      <div className="flex items-center justify-between px-1">
+        <h2 className="inline-flex items-center gap-2 text-sm font-semibold text-[#202629]"><span className="grid h-7 w-7 place-items-center rounded-lg bg-[#252a2d] text-white"><Activity size={14} /></span> Usage &amp; performance</h2>
+        <span className="text-[10px] text-[#8b9295]">Live data</span>
+      </div>
+      {!usage?.hasData ? (
+        <div className="rounded-2xl border border-[#e6e8e8] bg-white p-4">
+          <div className="text-xs font-semibold text-[#30383b]">Nothing to report yet</div>
+          <p className="mt-1 text-[11px] leading-relaxed text-[#7b8488]">{error || 'Usage, costs, and run performance will appear after your first agent run.'}</p>
+        </div>
+      ) : (
+        <>
+          {error && <div role="status" className="rounded-xl border border-[#dfe3e5] bg-[#f1f2f3] px-3 py-2 text-[10px] leading-relaxed text-[#687175]">Usage refresh issue: {error}</div>}
+          <div className="rounded-2xl border border-[#e6e8e8] bg-[#f7f8f8] p-3.5">
+            <div className="mb-2 text-[10px] font-semibold uppercase tracking-[.1em] text-[#8b9295]">Today</div>
+            <div className="grid grid-cols-2 gap-2">{metric('Total cost', money(usage.today.costUsd), <Coins size={13} />)}{metric('Tokens', count(usage.today.tokens), <Activity size={13} />)}</div>
+          </div>
+          <div className="rounded-2xl border border-[#e6e8e8] bg-[#f7f8f8] p-3.5">
+            <div className="mb-2 text-[10px] font-semibold uppercase tracking-[.1em] text-[#8b9295]">Last 7 days</div>
+            <div className="grid grid-cols-2 gap-2">{metric('Total cost', money(usage.last7Days.costUsd), <Coins size={13} />)}{metric('Tokens', count(usage.last7Days.tokens), <Activity size={13} />)}</div>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            {metric('Success rate', usage.successRatePercent === null ? 'Not available' : `${usage.successRatePercent}%`, <Activity size={13} />)}
+            {metric('Average run time', duration(usage.averageDurationSeconds), <Clock3 size={13} />)}
+          </div>
+          <div className="rounded-2xl border border-[#e6e8e8] bg-white p-3.5">
+            <div className="text-[11px] font-medium text-[#737c80]">Top failure reasons</div>
+            {usage.topFailureReasons.length ? <div className="mt-2 space-y-2">{usage.topFailureReasons.map((item) => <div key={item.reason} className="flex items-center justify-between gap-2 text-[11px]"><span className="truncate text-[#424a4e]">{item.reason}</span><span className="rounded-md bg-[#f1f2f3] px-2 py-0.5 font-semibold text-[#424a4e]">{item.count}</span></div>)}</div> : <p className="mt-1 text-[11px] text-[#7b8488]">No failures recorded</p>}
+          </div>
+          <div className="rounded-2xl border border-[#e6e8e8] bg-white p-3.5">
+            <div className="text-[11px] font-medium text-[#737c80]">Model &amp; fallback · last 7 days</div>
+            <div className="mt-2 flex items-start justify-between gap-3 text-[11px]"><span className="text-[#7b8488]">Most recently used</span><strong className="max-w-[60%] break-words text-right font-medium text-[#30383b]">{usage.modelUsed || 'Not available'}</strong></div>
+            <div className="mt-2 flex items-center justify-between gap-3 text-[11px]"><span className="text-[#7b8488]">Fallback takeovers</span><strong className="font-medium text-[#30383b]">{count(usage.fallbackTakeovers7d)}</strong></div>
+            <div className="mt-2 text-[10px] text-[#9aa0a2]">Success rate: {usage.successfulRuns} PRs from {usage.finishedRuns} finished runs</div>
+          </div>
+        </>
+      )}
+    </section>
+  )
+}
+
 export function App() {
   const [page, setPage] = useState<Page>('landing')
   const [authMode, setAuthMode] = useState<'signin' | 'signup'>('signin')
@@ -138,6 +195,8 @@ export function App() {
   const [tickets, setTickets] = useState<Ticket[]>([])
   const [repositories, setRepositories] = useState<Repository[]>([])
   const [serviceStatus, setServiceStatus] = useState<ServiceStatus | null>(null)
+  const [usage, setUsage] = useState<UsageData | null>(null)
+  const [usageError, setUsageError] = useState('')
   const [apiConnected, setApiConnected] = useState(false)
   const [apiError, setApiError] = useState('')
   const [runningTicket, setRunningTicket] = useState(false)
@@ -265,6 +324,22 @@ export function App() {
     const interval = window.setInterval(() => void refresh(), 5000)
     return () => { active = false; window.clearInterval(interval) }
   }, [account?.id, selectedId])
+
+  useEffect(() => {
+    if (!account) { setUsage(null); setUsageError(''); return }
+    let active = true
+    const refreshUsage = async () => {
+      try {
+        const latest = await apiCall<UsageData>('/usage')
+        if (active) { setUsage(latest); setUsageError('') }
+      } catch (error) {
+        if (active) setUsageError(error instanceof Error ? error.message : 'Could not load usage data.')
+      }
+    }
+    void refreshUsage()
+    const interval = window.setInterval(() => void refreshUsage(), 30000)
+    return () => { active = false; window.clearInterval(interval) }
+  }, [account?.id])
 
   useEffect(() => {
     if (!account || page !== 'settings') return
@@ -1230,39 +1305,12 @@ export function App() {
               </div>
             </div>
           )}
+          {account && <div className="xl:hidden border-t border-[#e5e8e9] bg-[#fbfcfc] p-4 sm:p-5"><div className="mx-auto max-w-[1180px]"><UsagePerformance usage={usage} error={usageError} /></div></div>}
         </main>
 
-        {/* Persistent Agent Assistant Panel */}
-        <aside className="hidden min-h-0 overflow-y-auto overscroll-contain [scrollbar-width:thin] xl:flex xl:w-[300px] 2xl:w-[330px] bg-[#fbfcfc] border-l border-[#e5e8e9] p-4 flex-col gap-4">
-          <div className="flex items-center justify-between px-1">
-            <span className="inline-flex items-center gap-2 text-sm font-semibold text-[#202629]"><span className="grid h-7 w-7 place-items-center rounded-lg bg-[#252a2d] text-white"><Sparkles size={14} /></span> Agent assistant</span>
-            <span className="inline-flex items-center gap-1.5 text-[10px] text-[#64716c]"><span className="w-1.5 h-1.5 rounded-full bg-emerald-500" /> Ready</span>
-          </div>
-          <div className="rounded-2xl bg-[#eef0f1] p-3.5 text-xs leading-relaxed text-[#424a4e]">Here’s what needs attention across your workspace.</div>
-          <div className="rounded-2xl border border-[#e6e8e8] bg-white p-3.5">
-            <div className="text-[11px] font-medium text-[#737c80] mb-2">Run summary</div>
-            <p className="text-xs leading-relaxed text-[#31383b]">{tickets.filter((t) => t.status === 'PR opened').length} pull request ready to review. {tickets.filter((t) => t.status === 'Failed').length} run needs a fix. {tickets.filter((t) => t.status === 'Needs input').length} ticket is waiting for your answer.</p>
-            <div className="mt-3 space-y-2">
-              {tickets.filter((t) => t.status === 'Needs input' || t.status === 'Failed' || t.status === 'PR opened').map((t) => <button key={t.id} type="button" onClick={() => openDetail(t)} className="w-full flex items-start gap-2 rounded-xl border border-[#eceeee] bg-white p-2.5 text-left cursor-pointer hover:border-[#cfd4d6]"><span className={`mt-1 w-2 h-2 shrink-0 rounded-full ${t.status === 'Failed' ? 'bg-rose-500' : t.status === 'Needs input' ? 'bg-[#171a1c]' : 'bg-emerald-500'}`} /><span className="min-w-0"><span className="block truncate text-[11px] font-medium text-[#31383b]">{t.title}</span><span className="block text-[10px] text-[#858d90] mt-0.5">{t.status} · {t.id}</span></span></button>)}
-            </div>
-          </div>
-          <div className="rounded-2xl border border-[#e6e8e8] bg-white p-3.5">
-            <div className="flex items-center justify-between mb-3"><span className="text-[11px] font-medium text-[#737c80]">Selected ticket</span><span className="text-[10px] text-[#9aa0a2]">{selected.id}</span></div>
-            <div className="text-xs font-semibold text-[#2b3134] leading-relaxed">{selected.title}</div>
-            <div className="mt-1 inline-flex items-center gap-1.5 text-[10px] text-[#687175]"><GitBranch size={11} />{selected.repo}</div>
-            <p className="text-[11px] text-[#7b8488] leading-relaxed mt-1.5">{selected.description}</p>
-            <div className="mt-3 border-t border-[#eff0f0] pt-3 space-y-2 text-[10px] text-[#727b7f]">
-              <div className="flex justify-between gap-3"><span>Build</span><strong className="font-medium text-[#3c4549]">{selected.buildStatus}</strong></div>
-              <div className="flex justify-between gap-3"><span>Tests</span><strong className="font-medium text-[#3c4549]">{selected.tests}</strong></div>
-              <div className="flex justify-between gap-3"><span>Run cost</span><strong className="font-medium text-[#3c4549]">{selected.cost}</strong></div>
-            </div>
-            {selected.prUrl && <a href={selected.prUrl} target="_blank" rel="noreferrer" className="mt-3 inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#252a2d] no-underline hover:text-[#171a1c]">Open pull request <ArrowUpRight size={12} /></a>}
-          </div>
-          <form onSubmit={(e) => { e.preventDefault(); if (reply.trim()) handleReplySubmit() }} className="mt-auto flex items-center gap-2 rounded-xl border border-[#dfe3e4] bg-white p-2 focus-within:border-[#aeb6b9]">
-            <input value={reply} onChange={(e) => setReply(e.target.value)} placeholder={selected.status === 'Needs input' ? 'Answer the agent…' : 'Ask about this run…'} className="min-w-0 flex-1 border-0 bg-transparent px-1 text-[11px] text-[#252a2d] placeholder:text-[#969da0] focus:outline-none" />
-            <button type="submit" aria-label="Send to agent" className="grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-[#171a1c] text-white border-0 cursor-pointer hover:bg-[#30373a]"><Send size={12} /></button>
-          </form>
-        </aside>
+        {account && <aside className="hidden min-h-0 overflow-y-auto overscroll-contain [scrollbar-width:thin] xl:block xl:w-[300px] 2xl:w-[330px] bg-[#fbfcfc] border-l border-[#e5e8e9] p-4">
+          <UsagePerformance usage={usage} error={usageError} />
+        </aside>}
       </div>
     </div>
   )

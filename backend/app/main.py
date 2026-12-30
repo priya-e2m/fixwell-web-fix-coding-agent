@@ -417,6 +417,60 @@ def dashboard(user: User = Depends(require_user), db: Session = Depends(get_db))
             "recentTickets": [ticket_json(t) for t in tickets[:8]], "repositories": [repository_json(r) for r in repos]}
 
 
+def utc_datetime(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+@app.get("/api/usage")
+def usage_performance(user: User = Depends(require_user), db: Session = Depends(get_db)):
+    now = now_utc()
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    week_start = now - timedelta(days=7)
+    runs = db.scalars(select(Run).join(Ticket, Ticket.id == Run.ticket_id).where(Ticket.user_id == user.id)).all()
+    steps = db.scalars(select(Step).join(Run, Run.id == Step.run_id).join(Ticket, Ticket.id == Run.ticket_id).where(Ticket.user_id == user.id)).all()
+    today_steps = [step for step in steps if (utc_datetime(step.created_at) or now) >= today_start]
+    week_steps = [step for step in steps if (utc_datetime(step.created_at) or now) >= week_start]
+
+    def totals(items):
+        if not items:
+            return {"costUsd": None, "tokens": None}
+        return {"costUsd": round(sum(float(step.cost_usd or 0) for step in items), 8),
+                "tokens": sum(int(step.tokens or 0) for step in items)}
+
+    finished = [run for run in runs if run.status in {"PR opened", "Failed"} and run.finished_at]
+    successful = sum(run.status == "PR opened" for run in finished)
+    durations = []
+    for run in finished:
+        started_at, finished_at = utc_datetime(run.created_at), utc_datetime(run.finished_at)
+        if started_at and finished_at and finished_at >= started_at:
+            durations.append((finished_at - started_at).total_seconds())
+
+    reasons = {
+        "Build failed": sum((run.build_result or "").lower() == "failed" for run in runs),
+        "Tests failed": sum((run.tests_result or "").lower() == "failed" for run in runs),
+        "Model error": sum(run.status == "Failed" and (run.build_result or "").lower() != "failed" and (run.tests_result or "").lower() != "failed" and any(term in (run.error or "").lower() for term in ("model", "provider", "429", "llm", "gemini", "openrouter")) for run in runs),
+    }
+    failure_reasons = [{"reason": label, "count": count} for label, count in sorted(reasons.items(), key=lambda item: (-item[1], item[0])) if count]
+    model_step = next((step for step in sorted(steps, key=lambda item: item.id, reverse=True)
+                       if step.tool == "agent_decision" and " selected the next tool" in step.action), None)
+    model_used = model_step.action.split(" selected the next tool", 1)[0] if model_step else None
+    fallback_takeovers = sum(step.tool == "provider_switch" and (utc_datetime(step.created_at) or now) >= week_start for step in steps)
+    return {
+        "hasData": bool(runs or steps),
+        "today": totals(today_steps),
+        "last7Days": totals(week_steps),
+        "successRatePercent": round(successful / len(finished) * 100, 1) if finished else None,
+        "successfulRuns": successful,
+        "finishedRuns": len(finished),
+        "averageDurationSeconds": round(sum(durations) / len(durations), 1) if durations else None,
+        "topFailureReasons": failure_reasons,
+        "modelUsed": model_used,
+        "fallbackTakeovers7d": fallback_takeovers if steps else None,
+    }
+
+
 def repository_json(repo: Repository):
     return {"id": repo.id, "name": repo.name, "githubUrl": repo.github_url, "defaultBranch": repo.default_branch,
             "buildCommand": repo.build_command, "testCommand": repo.test_command, "isAvailable": repo.is_available}
