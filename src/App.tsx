@@ -688,7 +688,7 @@ export function App() {
           </section>
           <section className="flex min-h-[600px] flex-col justify-center p-6 sm:p-10 lg:p-14">
             <div className="mb-8 md:hidden"><span className="grid h-10 w-10 place-items-center rounded-xl bg-[#171a1c] text-white"><Code2 size={19} /></span></div>
-            <div className="mb-7"><div className="text-[10px] font-semibold uppercase tracking-[.15em] text-[#697276]">{authMode === 'signin' ? 'Welcome back' : 'Get started'}</div><h2 className="mt-3 text-3xl font-semibold tracking-[-.05em]">{authMode === 'signin' ? 'Sign in to Fixwell' : 'Create your account'}</h2><p className="mt-2 text-sm leading-relaxed text-[#687175]">{authMode === 'signin' ? 'Pick up where your team left off.' : 'Start reviewing small fixes with confidence.'}</p></div>
+            <div className="mb-7"><div className="text-[10px] font-semibold uppercase tracking-[.15em] text-[#697276]">{authMode === 'signin' ? 'Welcome back' : 'Get started'}</div><h2 className="nv-serif mt-3 text-3xl">{authMode === 'signin' ? 'Sign in to Fixwell' : 'Create your account'}</h2><p className="mt-2 text-sm leading-relaxed text-[#687175]">{authMode === 'signin' ? 'Pick up where your team left off.' : 'Start reviewing small fixes with confidence.'}</p></div>
             <div className="mb-6 grid grid-cols-2 rounded-xl bg-[#f1f2f3] p-1"><button type="button" onClick={() => setAuthMode('signin')} className={`h-10 rounded-lg border-0 text-xs font-semibold cursor-pointer ${authMode === 'signin' ? 'bg-white text-[#171a1c] shadow-sm' : 'bg-transparent text-[#747d81]'}`}>Sign in</button><button type="button" onClick={() => setAuthMode('signup')} className={`h-10 rounded-lg border-0 text-xs font-semibold cursor-pointer ${authMode === 'signup' ? 'bg-white text-[#171a1c] shadow-sm' : 'bg-transparent text-[#747d81]'}`}>Sign up</button></div>
             <form onSubmit={handleAuth} className="space-y-4">
               {authNotice && <div role="alert" className="rounded-xl border border-[#dfe3e5] bg-[#f1f2f3] px-3.5 py-3 text-xs text-[#42494d]">{authNotice}</div>}
@@ -1073,7 +1073,7 @@ export function App() {
                   <div className="flex items-center gap-2 text-[11px] font-medium uppercase tracking-[0.13em] text-[#8b827e] mb-2">
                     <span className="w-2 h-2 rounded-full bg-[#171a1c]" /> Your workspace
                   </div>
-                  <h1 className="text-[26px] sm:text-[32px] tracking-[-0.04em] font-semibold text-[#171a1c]">Good morning, {account?.name?.split(' ')[0] || 'there'}</h1>
+                  <h1 className="nv-serif text-[26px] sm:text-[32px] text-[#171a1c]">Good morning, {account?.name?.split(' ')[0] || 'there'}</h1>
                   <p className="text-sm text-[#7c726d] mt-1">Here’s what moved while you were away.</p>
                 </div>
                 <div className="flex gap-2">
@@ -1302,7 +1302,7 @@ export function App() {
           {page === 'new' && (
             <div className="w-full max-w-[1040px] mx-auto px-4 sm:px-8 xl:px-10 py-6 sm:py-10">
               <button type="button" onClick={() => navigate('board')} className="inline-flex items-center gap-2 text-xs font-medium text-[#727c80] hover:text-[#171a1c] bg-transparent border-0 p-0 mb-7 cursor-pointer"><ArrowLeft size={14} /> Back to overview</button>
-              <div className="mb-7"><div className="flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[.14em] text-[#8b9295] mb-2"><span className="w-2 h-2 rounded-full bg-[#171a1c]" /> New request</div><h1 className="text-[28px] sm:text-[36px] font-semibold tracking-[-.045em] text-[#171a1c]">What should we <span className="text-[#171a1c]">fix?</span></h1><p className="mt-2 text-sm text-[#687175]">Give the agent the context it needs. If anything is unclear, it will ask before editing.</p></div>
+              <div className="mb-7"><div className="flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[.14em] text-[#8b9295] mb-2"><span className="w-2 h-2 rounded-full bg-[#171a1c]" /> New request</div><h1 className="nv-serif text-[28px] sm:text-[36px] text-[#171a1c]">What should we <span className="nv-serif-italic text-[#171a1c]">fix?</span></h1><p className="mt-2 text-sm text-[#687175]">Give the agent the context it needs. If anything is unclear, it will ask before editing.</p></div>
               <div className="grid lg:grid-cols-[minmax(0,1.45fr)_minmax(250px,.8fr)] gap-5 items-start">
                 <form onSubmit={handleCreateTicket} className="rounded-2xl border border-[#dfe3e5] bg-[#ffffff] p-5 sm:p-7 shadow-[0_4px_18px_rgba(30,38,42,.04)]">
                   {!ticketRepositories.length && <div className="mb-5 rounded-xl border border-[#dfe3e5] bg-[#f1f2f3] p-4"><div className="text-xs font-semibold text-[#252b2e]">Connect a GitHub repository first</div><p className="mb-3 mt-1 text-[11px] leading-relaxed text-[#687175]">Tickets can only run against a repository you allowed in the GitHub App.</p><button type="button" onClick={() => navigate('board')} className="rounded-xl bg-[#171a1c] px-3.5 py-2.5 text-xs font-semibold text-white border-0 cursor-pointer">Set up GitHub <ArrowRight size={13} className="ml-1 inline" /></button></div>}
@@ -1323,7 +1323,7 @@ export function App() {
           {page === 'profile' && (
             <div className="w-full max-w-[920px] mx-auto px-4 sm:px-8 py-7 sm:py-10">
               <button type="button" onClick={() => navigate('board')} className="inline-flex items-center gap-2 text-xs font-medium text-[#727c80] hover:text-[#171a1c] bg-transparent border-0 p-0 mb-7 cursor-pointer"><ArrowLeft size={14} /> Back to overview</button>
-              <div className="mb-7"><div className="text-[10px] font-semibold uppercase tracking-[.14em] text-[#8b9295] mb-2">Account</div><h1 className="text-3xl font-semibold tracking-[-.045em] text-[#171a1c]">Your profile</h1><p className="mt-2 text-sm text-[#687175]">Manage your account and connected repositories.</p></div>
+              <div className="mb-7"><div className="text-[10px] font-semibold uppercase tracking-[.14em] text-[#8b9295] mb-2">Account</div><h1 className="nv-serif text-3xl text-[#171a1c]">Your profile</h1><p className="mt-2 text-sm text-[#687175]">Manage your account and connected repositories.</p></div>
               {profileMessage && <div role="status" className="mb-5 rounded-xl border border-[#dfe3e5] bg-[#f1f2f3] px-4 py-3 text-xs text-[#42494d]">{profileMessage}</div>}
               <div className="grid gap-5 lg:grid-cols-2">
                 <section className="rounded-2xl border border-[#dfe3e5] bg-white p-5 sm:p-6">
