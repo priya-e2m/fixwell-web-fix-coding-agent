@@ -91,7 +91,27 @@ class OpenAICompatibleProvider:
             raise ProviderRequestError(self.name, self.model, "timeout",
                                        f"{self.name}/{self.model} timed out.", retryable=True) from error
         except httpx.HTTPStatusError as error:
-            raise _error_from_status(self.name, self.model, error.response.status_code) from error
+            mapped = _error_from_status(self.name, self.model, error.response.status_code)
+            try:
+                body = error.response.json()
+                provider_error = body.get("error", body) if isinstance(body, dict) else {}
+                detail = provider_error.get("message", "") if isinstance(provider_error, dict) else ""
+                failed_generation = provider_error.get("failed_generation") if isinstance(provider_error, dict) else None
+                if isinstance(failed_generation, dict):
+                    reason = failed_generation.get("reason")
+                    if reason:
+                        detail = f"{detail} ({reason})" if detail else str(reason)
+                elif isinstance(failed_generation, str) and failed_generation:
+                    detail = f"{detail} ({failed_generation})" if detail else failed_generation
+            except (ValueError, TypeError):
+                detail = ""
+            if detail:
+                mapped = ProviderRequestError(
+                    mapped.provider, mapped.model, mapped.category,
+                    f"{mapped} Provider said: {str(detail)[:500]}",
+                    retryable=mapped.retryable, status_code=mapped.status_code,
+                )
+            raise mapped from error
         except httpx.RequestError as error:
             raise ProviderRequestError(self.name, self.model, "network",
                                        f"Could not reach {self.name}/{self.model}.", retryable=True) from error
