@@ -149,6 +149,8 @@ def migrate_and_seed():
                 connection.execute(text("ALTER TABLE tickets ADD COLUMN repository_id INTEGER REFERENCES repositories(id)"))
             if table == "runs" and table in tables and "repository_id" not in cols:
                 connection.execute(text("ALTER TABLE runs ADD COLUMN repository_id INTEGER REFERENCES repositories(id)"))
+            if table == "runs" and table in tables and "workspace_snapshot" not in cols:
+                connection.execute(text("ALTER TABLE runs ADD COLUMN workspace_snapshot TEXT NOT NULL DEFAULT '{}'"))
             if table in tables and "user_id" not in cols:
                 if table == "runs":
                     continue
@@ -204,7 +206,18 @@ def claim_next_job():
         ticket = db.get(Ticket, job.ticket_id)
         if not ticket: db.commit(); return None
         ticket.status = "Running"
-        run = Run(ticket_id=ticket.id, repository_id=ticket.repository_id, status="Running")
+        previous = db.scalar(select(Run).where(Run.ticket_id == ticket.id).order_by(Run.id.desc()).limit(1))
+        resumable = previous if previous and previous.status in {"Failed", "Needs input"} else None
+        snapshot = resumable.workspace_snapshot if resumable else "{}"
+        try:
+            parsed_snapshot = json.loads(snapshot or "{}")
+            has_saved_changes = isinstance(parsed_snapshot, dict) and bool(parsed_snapshot)
+        except (TypeError, json.JSONDecodeError):
+            has_saved_changes = False
+        run = Run(ticket_id=ticket.id, repository_id=ticket.repository_id, status="Running",
+                  attempt=resumable.attempt if resumable and has_saved_changes else 0,
+                  files_changed=resumable.files_changed if resumable and has_saved_changes else "[]",
+                  workspace_snapshot=snapshot if has_saved_changes else "{}")
         db.add(run); db.flush(); result = run.id; db.commit(); return result
 
 
