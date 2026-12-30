@@ -2,7 +2,7 @@ import posixpath
 import re
 
 
-ALLOWED_TOOLS = {"search", "read_file", "edit_file", "run_build", "run_tests", "ask_question", "finish"}
+ALLOWED_TOOLS = {"search", "read_file", "edit_file", "create_file", "run_build", "run_tests", "ask_question", "finish"}
 PROTECTED_PARTS = {".github", "node_modules", ".git"}
 PROTECTED_NAMES = {"package.json", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock"}
 TEST_PATH = re.compile(r"(^|/)(__tests__|tests?|specs?)(/|$)|\.(test|spec)\.[^.]+$", re.I)
@@ -22,7 +22,7 @@ def safe_repo_path(value: str) -> str:
     path = normalize_repo_path(value)
     parts = path.split("/")
     if any(part in PROTECTED_PARTS for part in parts) or parts[-1] in PROTECTED_NAMES or TEST_PATH.search(path):
-        raise ValueError("Agent policy blocks edits to tests, package manifests, lockfiles, and .github/.")
+        raise ValueError("Agent policy blocks changes to tests, package manifests, lockfiles, and .github/.")
     return path
 
 

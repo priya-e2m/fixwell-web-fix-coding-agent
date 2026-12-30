@@ -6,7 +6,7 @@ PostgreSQL stores repositories, tickets, runs, step events, pull requests, and d
 
 ## Agent boundaries
 
-The model sees exactly seven function tools: `search`, `read_file`, `edit_file`, `run_build`, `run_tests`, `ask_question`, and `finish`. Paths are validated by the API before reads or writes. Edits require a prior read and are denied for test paths, package manifests/lockfiles, and `.github/`. The server caps edits at three per run. Build and tests use fixed npm commands with a 90-second timeout; the model cannot provide a shell command.
+The model sees exactly eight function tools: `search`, `read_file`, `edit_file`, `create_file`, `run_build`, `run_tests`, `ask_question`, and `finish`. Paths are validated by the API before reads or writes. Edits require a prior read. File creation is allowed only when the ticket explicitly requests a new file and can never overwrite an existing path. Both operations are denied for test paths, package manifests/lockfiles, and `.github/`. The server caps file changes at three per run. Build and tests use fixed npm commands with a 90-second timeout; the model cannot provide a shell command.
 
 ## Sandbox and credentials
 
