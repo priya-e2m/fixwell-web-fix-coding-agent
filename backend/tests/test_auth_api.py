@@ -94,7 +94,7 @@ class AuthApiTests(unittest.TestCase):
         ), patch("app.main.github_private_key_configured", return_value=True):
             connect = client.get("/api/github/connect")
         self.assertEqual(connect.status_code, 200, connect.text)
-        self.assertIn("https://github.com/apps/fixwell-demo/installations/new?state=", connect.json()["url"])
+        self.assertIn("https://github.com/login/oauth/authorize?", connect.json()["url"])
         self.assertEqual(client.post("/api/tickets", json={
             "title": "Blocked without a connected repo", "description": "A fresh account cannot create a ticket before connecting a repository.",
             "repository_id": 1,
