@@ -202,6 +202,7 @@ export function App() {
     if (githubState === 'cancelled') setGithubSetupMessage({ message: 'GitHub setup was canceled. You can safely try again.', action: 'connect' })
     else if (githubState === 'pending') setGithubSetupMessage({ message: 'Your organization needs to approve this GitHub App. After approval, check again to finish connecting.', action: 'connect' })
     else if (githubState === 'expired') setGithubSetupMessage({ message: 'This GitHub setup link expired. Start again to create a fresh secure link.', action: 'connect' })
+    else if (githubState === 'not-authorized') setGithubSetupMessage({ message: 'GitHub did not confirm that the selected installation belongs to this app and account. Start again and choose the correct GitHub account.', action: 'connect' })
     else if (githubState === 'empty') setGithubSetupMessage({ message: 'GitHub connected, but no repositories were selected. Give the app access to at least one repository, then refresh.', action: 'manage' })
     else if (githubState === 'connected' && params.get('sync') === 'failed') setGithubSetupMessage({ message: 'GitHub connected, but repository sync did not finish. Try refreshing the repositories.', action: 'refresh' })
     else if (githubState === 'connected') setGithubSetupMessage({ message: 'GitHub connected and your allowed repositories are ready.', action: 'refresh' })

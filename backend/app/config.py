@@ -24,6 +24,7 @@ GITHUB_APP_ID = os.getenv("GITHUB_APP_ID", "")
 FRONTEND_URL = os.getenv("FRONTEND_URL", "")
 GITHUB_CALLBACK_URL = os.getenv("GITHUB_CALLBACK_URL", "")
 GITHUB_SETUP_URL = os.getenv("GITHUB_SETUP_URL", "")
+GITHUB_WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET", "")
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true"
 COOKIE_SAMESITE = os.getenv("COOKIE_SAMESITE", "lax")
 SESSION_DAYS = int(os.getenv("SESSION_DAYS", "14"))

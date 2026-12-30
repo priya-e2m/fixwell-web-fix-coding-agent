@@ -19,7 +19,7 @@ import jwt
 
 from .agent import process_queue_job
 from .config import (COOKIE_SAMESITE, COOKIE_SECURE, FRONTEND_URL, GITHUB_CALLBACK_URL, GITHUB_SETUP_URL, GITHUB_APP_CLIENT_ID,
-                     GITHUB_APP_CLIENT_SECRET, GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY, GITHUB_APP_SLUG, LLM_API_KEY, LLM_MODEL,
+                     GITHUB_APP_CLIENT_SECRET, GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY, GITHUB_APP_SLUG, GITHUB_WEBHOOK_SECRET, LLM_API_KEY, LLM_MODEL,
                      SESSION_DAYS, SANDBOX_PROVIDER, RUN_WORKER, JWT_SECRET, JWT_ISSUER,
                      AUTH_RATE_LIMIT_PER_MINUTE)
 from .db import Base, SessionLocal, engine
@@ -578,7 +578,8 @@ async def installation_token(installation_id: int, github_repo_id: int | None = 
     response.raise_for_status(); return response.json()["token"]
 
 
-async def sync_user_repositories(user: User, installation_id: int, db: Session) -> list[Repository]:
+async def sync_user_repositories(user: User, installation_id: int, db: Session,
+                                 permitted_repository_ids: set[int] | None = None) -> list[Repository]:
     """Refresh the exact repository set granted to one user's GitHub installation."""
     token = await installation_token(installation_id)
     items = []
@@ -599,6 +600,8 @@ async def sync_user_repositories(user: User, installation_id: int, db: Session) 
 
     allowed_urls = set()
     for item in items:
+        if permitted_repository_ids is not None and int(item["id"]) not in permitted_repository_ids:
+            continue
         full_name = item["full_name"]
         html_url = item["html_url"].rstrip("/")
         allowed_urls.add(html_url.casefold())
@@ -652,11 +655,13 @@ async def github_callback(code: str | None = None, state: str | None = None, err
             page += 1
     if oauth.installation_id:
         match = next((x for x in installation_items if int(x["id"]) == oauth.installation_id), None)
-        if not match:
-            preference = db.get(GithubSetupPreference, oauth.user_id) or GithubSetupPreference(user_id=oauth.user_id)
-            preference.organization_pending = True
-            db.add(preference); db.commit()
-            return Response(status_code=302, headers={"Location": f"{FRONTEND_URL}/?github=pending"})
+        belongs_to_app = bool(match) and (
+            str(match.get("app_id", "")) == str(GITHUB_APP_ID)
+            or str(match.get("app_slug", "")).casefold() == GITHUB_APP_SLUG.casefold()
+        )
+        if not match or not belongs_to_app:
+            db.delete(oauth); db.commit()
+            return Response(status_code=302, headers={"Location": f"{FRONTEND_URL}/?github=not-authorized"})
     else:
         match = next((x for x in installation_items if str(x.get("app_id", "")) == str(GITHUB_APP_ID) or str(x.get("app_slug", "")).casefold() == GITHUB_APP_SLUG.casefold()), None)
         if not match:
@@ -664,18 +669,40 @@ async def github_callback(code: str | None = None, state: str | None = None, err
             # with this state and then resumes the same OAuth authorization.
             install_url = f"https://github.com/apps/{GITHUB_APP_SLUG}/installations/new?{urlencode({'state': state})}"
             return Response(status_code=302, headers={"Location": install_url})
+    verified_installation_id = int(match["id"])
+    user_repository_ids: set[int] = set()
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            page = 1
+            while True:
+                accessible = await client.get(
+                    f"https://api.github.com/user/installations/{verified_installation_id}/repositories",
+                    params={"per_page": 100, "page": page},
+                    headers={"Authorization": f"Bearer {access_token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"},
+                )
+                accessible.raise_for_status()
+                batch = accessible.json().get("repositories", [])
+                user_repository_ids.update(int(repo["id"]) for repo in batch if repo.get("id") is not None)
+                if len(batch) < 100:
+                    break
+                page += 1
+    except httpx.HTTPStatusError:
+        db.delete(oauth); db.commit()
+        return Response(status_code=302, headers={"Location": f"{FRONTEND_URL}/?github=not-authorized"})
     user = db.get(User, oauth.user_id)
     if not user: raise HTTPException(status_code=400, detail="Fixwell account no longer exists.")
     existing = db.scalar(select(GithubInstallation).where(GithubInstallation.user_id == user.id))
-    if existing: existing.installation_id = int(match["id"]); existing.account_login = match["account"]["login"]; existing.account_type = match["account"]["type"]
-    else: db.add(GithubInstallation(user_id=user.id, installation_id=int(match["id"]), account_login=match["account"]["login"], account_type=match["account"]["type"]))
+    if existing: existing.installation_id = verified_installation_id; existing.account_login = match["account"]["login"]; existing.account_type = match["account"]["type"]
+    else: db.add(GithubInstallation(user_id=user.id, installation_id=verified_installation_id, account_login=match["account"]["login"], account_type=match["account"]["type"]))
     preference = db.get(GithubSetupPreference, user.id)
     if preference:
         preference.organization_pending = False
         preference.skipped = False
     db.query(OAuthState).filter(OAuthState.user_id == user.id).delete(); db.commit()
     try:
-        connected_repositories = await sync_user_repositories(user, int(match["id"]), db)
+        connected_repositories = await sync_user_repositories(
+            user, verified_installation_id, db, permitted_repository_ids=user_repository_ids,
+        )
     except Exception:
         return Response(status_code=302, headers={"Location": f"{FRONTEND_URL}/?github=connected&sync=failed"})
     suffix = "empty" if not connected_repositories else "connected"
@@ -694,6 +721,57 @@ async def github_refresh(user: User = Depends(require_user), db: Session = Depen
     except Exception as error:
         raise HTTPException(status_code=502, detail=f"GitHub repository refresh failed: {error}")
     return {"repositories": [repository_json(repo) for repo in repos], "count": len(repos)}
+
+
+@app.post("/api/github/webhook")
+async def github_webhook(request: Request, db: Session = Depends(get_db)):
+    if not GITHUB_WEBHOOK_SECRET:
+        raise HTTPException(status_code=503, detail="GitHub webhook verification is not configured.")
+    body = await request.body()
+    signature = request.headers.get("X-Hub-Signature-256", "")
+    expected = "sha256=" + hmac.new(GITHUB_WEBHOOK_SECRET.encode(), body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(signature, expected):
+        raise HTTPException(status_code=401, detail="Invalid GitHub webhook signature.")
+    event_name = request.headers.get("X-GitHub-Event", "")
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError as error:
+        raise HTTPException(status_code=400, detail="Invalid GitHub webhook payload.") from error
+    installation_id = payload.get("installation", {}).get("id")
+    if not installation_id:
+        return {"ok": True, "ignored": True}
+    installation_rows = db.scalars(select(GithubInstallation).where(
+        GithubInstallation.installation_id == int(installation_id)
+    )).all()
+    user_ids = {row.user_id for row in installation_rows}
+    if event_name == "installation" and payload.get("action") in {"deleted", "suspend"}:
+        db.query(GithubInstallation).filter(GithubInstallation.installation_id == int(installation_id)).delete()
+        affected_repositories = db.scalars(select(Repository).where(
+            Repository.user_id.in_(user_ids), Repository.github_url.is_not(None)
+        )).all() if user_ids else []
+        for repo in affected_repositories:
+            repo.is_available = False
+    elif event_name == "installation_repositories":
+        removed = payload.get("repositories_removed", [])
+        removed_ids = [int(repo["id"]) for repo in removed if repo.get("id") is not None]
+        if removed_ids and user_ids:
+            for repo in db.scalars(select(Repository).where(
+                Repository.user_id.in_(user_ids), Repository.github_repo_id.in_(removed_ids)
+            )).all():
+                repo.is_available = False
+        # Reconcile the full list too: GitHub sends an empty removed array
+        # when selection changes from all repositories to selected ones.
+        for user_id in user_ids:
+            user = db.get(User, user_id)
+            if user:
+                try:
+                    await sync_user_repositories(user, int(installation_id), db)
+                except Exception:
+                    # Explicit removals above are still safely disabled; a
+                    # later user-triggered refresh can recover from transient errors.
+                    continue
+    db.commit()
+    return {"ok": True}
 
 
 @app.get("/api/github/manage")

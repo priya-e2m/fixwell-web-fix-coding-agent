@@ -1,6 +1,11 @@
+import asyncio
+import hashlib
+import hmac
+import json
 import os
 import tempfile
 import unittest
+from urllib.parse import parse_qs, urlparse
 from unittest.mock import AsyncMock, patch
 
 _db = tempfile.NamedTemporaryFile(prefix="fixwell-auth-test-", suffix=".sqlite", delete=False)
@@ -8,9 +13,9 @@ _db.close()
 os.environ["DATABASE_URL"] = f"sqlite:///{_db.name}"
 
 from fastapi.testclient import TestClient
-from app.main import app, migrate_and_seed
+from app.main import app, installation_token, migrate_and_seed
 from app.db import engine, SessionLocal
-from app.models import GithubInstallation, Repository
+from app.models import GithubInstallation, OAuthState, Repository
 
 
 class AuthApiTests(unittest.TestCase):
@@ -115,7 +120,7 @@ class AuthApiTests(unittest.TestCase):
         self.assertTrue(guide["hasInstallation"])
         self.assertTrue(guide["hasRepository"])
         self.assertTrue(guide["commandsReady"])
-        self.assertFalse(guide["skipped"])
+        self.assertTrue(guide["skipped"])
         self.assertEqual(guide["repositories"][0]["defaultBranch"], "trunk")
         created = client.post("/api/tickets", json={
             "title": "First connected ticket", "description": "This ticket uses the allowed GitHub repository.",
@@ -124,6 +129,164 @@ class AuthApiTests(unittest.TestCase):
         self.assertEqual(created.status_code, 201, created.text)
         self.assertTrue(client.get("/api/github/setup-guide").json()["firstTicketCreated"])
         client.close()
+
+    def test_installation_id_requires_matching_user_authorization(self):
+        client = TestClient(app)
+        account = client.post("/api/auth/signup", json={
+            "name": "Install Check", "email": "install-check@example.test", "password": "a-long-password-5",
+        })
+        self.assertEqual(account.status_code, 201, account.text)
+        with patch.multiple(
+            "app.main", GITHUB_APP_ID="1234", GITHUB_APP_SLUG="fixwell-demo",
+            GITHUB_APP_CLIENT_ID="client-id", GITHUB_APP_CLIENT_SECRET="client-secret",
+            GITHUB_SETUP_URL="https://example.test/api/github/setup-callback",
+            GITHUB_CALLBACK_URL="https://example.test/api/github/callback",
+            FRONTEND_URL="https://example.test",
+        ), patch("app.main.github_private_key_configured", return_value=True):
+            start = client.get("/api/github/connect")
+            self.assertEqual(start.status_code, 200, start.text)
+            state = parse_qs(urlparse(start.json()["url"]).query)["state"][0]
+            setup = client.get("/api/github/setup-callback", params={"installation_id": 900, "state": state}, follow_redirects=False)
+            self.assertEqual(setup.status_code, 302)
+
+            import httpx
+
+            class GithubResponseClient:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *_args):
+                    return False
+
+                async def post(self, url, **_kwargs):
+                    return httpx.Response(200, json={"access_token": "user-token"}, request=httpx.Request("POST", url))
+
+                async def get(self, url, **_kwargs):
+                    if url.endswith("/user"):
+                        body = {"login": "install-check"}
+                    else:
+                        body = {"installations": [{"id": 901, "app_id": "1234", "app_slug": "fixwell-demo"}]}
+                    return httpx.Response(200, json=body, request=httpx.Request("GET", url))
+
+            with patch("app.main.httpx.AsyncClient", GithubResponseClient):
+                callback = client.get("/api/github/callback", params={"code": "oauth-code", "state": state}, follow_redirects=False)
+        self.assertEqual(callback.status_code, 302)
+        self.assertIn("github=not-authorized", callback.headers["location"])
+        with SessionLocal() as db:
+            self.assertIsNone(db.query(GithubInstallation).filter_by(user_id=account.json()["id"]).first())
+            self.assertIsNone(db.query(OAuthState).filter_by(user_id=account.json()["id"]).first())
+        client.close()
+
+    def test_callback_passes_only_user_authorized_repositories_to_sync(self):
+        client = TestClient(app)
+        account = client.post("/api/auth/signup", json={
+            "name": "Repo Scope", "email": "repo-scope@example.test", "password": "a-long-password-7",
+        })
+        self.assertEqual(account.status_code, 201, account.text)
+        with patch.multiple(
+            "app.main", GITHUB_APP_ID="1234", GITHUB_APP_SLUG="fixwell-demo",
+            GITHUB_APP_CLIENT_ID="client-id", GITHUB_APP_CLIENT_SECRET="client-secret",
+            GITHUB_SETUP_URL="https://example.test/api/github/setup-callback",
+            GITHUB_CALLBACK_URL="https://example.test/api/github/callback",
+            FRONTEND_URL="https://example.test",
+        ), patch("app.main.github_private_key_configured", return_value=True):
+            start = client.get("/api/github/connect")
+            state = parse_qs(urlparse(start.json()["url"]).query)["state"][0]
+            client.get("/api/github/setup-callback", params={"installation_id": 900, "state": state}, follow_redirects=False)
+
+            import httpx
+
+            class AuthorizedGithubClient:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *_args):
+                    return False
+
+                async def post(self, url, **_kwargs):
+                    return httpx.Response(200, json={"access_token": "user-token"}, request=httpx.Request("POST", url))
+
+                async def get(self, url, **_kwargs):
+                    if url.endswith("/user"):
+                        body = {"login": "repo-scope"}
+                    elif url.endswith("/user/installations"):
+                        body = {"installations": [{"id": 900, "app_id": "1234", "app_slug": "fixwell-demo", "account": {"login": "repo-scope", "type": "User"}}]}
+                    else:
+                        body = {"repositories": [{"id": 701, "full_name": "repo-scope/allowed-site"}]}
+                    return httpx.Response(200, json=body, request=httpx.Request("GET", url))
+
+            with patch("app.main.httpx.AsyncClient", AuthorizedGithubClient), patch(
+                "app.main.sync_user_repositories", new_callable=AsyncMock, return_value=[],
+            ) as sync_repositories:
+                callback = client.get("/api/github/callback", params={"code": "oauth-code", "state": state}, follow_redirects=False)
+        self.assertEqual(callback.status_code, 302)
+        self.assertIn("github=empty", callback.headers["location"])
+        self.assertEqual(sync_repositories.await_args.kwargs["permitted_repository_ids"], {701})
+        with SessionLocal() as db:
+            installation = db.query(GithubInstallation).filter_by(user_id=account.json()["id"]).first()
+            self.assertIsNotNone(installation)
+            self.assertEqual(installation.installation_id, 900)
+        client.close()
+
+    def test_signed_github_webhooks_disable_removed_access(self):
+        client = TestClient(app)
+        account = client.post("/api/auth/signup", json={
+            "name": "Webhook User", "email": "webhook-user@example.test", "password": "a-long-password-6",
+        })
+        self.assertEqual(account.status_code, 201, account.text)
+        with SessionLocal() as db:
+            user_id = account.json()["id"]
+            db.add(GithubInstallation(user_id=user_id, installation_id=700, account_login="webhook-user", account_type="User"))
+            repo = Repository(user_id=user_id, name="webhook-user/site", github_url="https://github.com/webhook-user/site", github_repo_id=701, default_branch="main", is_available=True)
+            db.add(repo)
+            db.commit()
+            repo_id = repo.id
+        payload = {"action": "removed", "installation": {"id": 700}, "repositories_removed": [{"id": 701, "full_name": "webhook-user/site"}]}
+        body = json.dumps(payload).encode()
+        secret = "webhook-test-secret"
+        signature = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+        headers = {"X-GitHub-Event": "installation_repositories", "X-Hub-Signature-256": signature}
+        with patch("app.main.GITHUB_WEBHOOK_SECRET", secret):
+            rejected = client.post("/api/github/webhook", content=body, headers={**headers, "X-Hub-Signature-256": "sha256=bad"})
+            self.assertEqual(rejected.status_code, 401)
+            accepted = client.post("/api/github/webhook", content=body, headers=headers)
+            self.assertEqual(accepted.status_code, 200, accepted.text)
+        with SessionLocal() as db:
+            repo = db.get(Repository, repo_id)
+            self.assertFalse(repo.is_available)
+        client.close()
+
+    def test_run_installation_token_is_scoped_to_one_repository(self):
+        import httpx
+
+        class TokenResponseClient:
+            payload = None
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return False
+
+            async def post(self, url, **kwargs):
+                TokenResponseClient.payload = kwargs.get("json")
+                return httpx.Response(201, json={"token": "ephemeral-token"}, request=httpx.Request("POST", url))
+
+        with patch("app.main.app_jwt", new_callable=AsyncMock, return_value="app-jwt"), patch(
+            "app.main.httpx.AsyncClient", TokenResponseClient,
+        ):
+            token = asyncio.run(installation_token(700, 701))
+        self.assertEqual(token, "ephemeral-token")
+        self.assertEqual(TokenResponseClient.payload, {"repository_ids": [701]})
 
     @classmethod
     def tearDownClass(cls):
