@@ -42,6 +42,7 @@ class RepositoryAdd(BaseModel):
 
 
 class AgentPreferencesUpdate(BaseModel):
+    class Config:
+        extra = "forbid"
+
     max_fix_attempts: int = Field(ge=1, le=3)
-    requests_per_minute: int = Field(ge=40, le=300)
-    session_days: int = Field(ge=1, le=30)

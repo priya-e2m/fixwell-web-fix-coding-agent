@@ -29,7 +29,6 @@ import {
   Terminal,
   X,
   Github,
-  UserRound,
   LogOut,
   RefreshCw,
   ExternalLink,
@@ -80,9 +79,9 @@ type Repository = {
 
 type Account = { id: number; name: string; email: string; githubConnected: boolean; githubAccount?: string | null }
 type ServiceStatus = { model: string; modelConfigured: boolean; githubConfigured: boolean; sandboxProvider: string }
-type AgentRules = { maxFixAttempts: number; requestsPerMinute: number; authMode: string; sessionDays: number }
+type AgentRules = { maxFixAttempts: number }
 type UsageTotals = { costUsd: number | null; tokens: number | null }
-type UsageData = { hasData: boolean; today: UsageTotals; successRatePercent: number | null; successfulRuns: number; finishedRuns: number; averageDurationSeconds: number | null; topFailureReasons: { reason: string; count: number }[]; modelUsed: string | null; fallbackTakeovers: number | null; pullRequests: { number: number; title: string; url: string; createdAt: string | null; ticketCode: string; ticketTitle: string; repository: string }[] }
+type UsageData = { hasData: boolean; today: UsageTotals; successRatePercent: number | null; successfulRuns: number; finishedRuns: number; averageDurationSeconds: number | null; averageFixToPrSeconds: number | null; topFailureReasons: { reason: string; count: number }[]; modelUsed: string | null; fallbackTakeovers: number | null; pullRequests: { number: number; title: string; url: string; createdAt: string | null; ticketCode: string; ticketTitle: string; repository: string }[] }
 type AuthSession = { authenticated: boolean; sessionExpired: boolean; user?: Account }
 type GithubSetupGuide = { hasInstallation: boolean; installationAccount: string | null; repositories: Repository[]; repositoryCount: number; hasRepository: boolean; commandsReady: boolean; firstTicketCreated: boolean; firstTicketCount: number; skipped: boolean; organizationPending: boolean; githubAppAvailable: boolean; installUrl: string | null; manageUrl: string | null }
 type SetupNotice = { message: string; action: 'connect' | 'manage' | 'refresh' }
@@ -227,7 +226,7 @@ export function App() {
   const [githubSetupGuide, setGithubSetupGuide] = useState<GithubSetupGuide | null>(null)
   const [githubSetupMessage, setGithubSetupMessage] = useState<SetupNotice | null>(null)
   const [skippingSetup, setSkippingSetup] = useState(false)
-  const [agentRules, setAgentRules] = useState<AgentRules>({ maxFixAttempts: 3, requestsPerMinute: 60, authMode: 'JWT in an httpOnly cookie, backed by revocable per-user database sessions', sessionDays: 14 })
+  const [agentRules, setAgentRules] = useState<AgentRules>({ maxFixAttempts: 3 })
   const [rulesMessage, setRulesMessage] = useState('')
   const [savingRules, setSavingRules] = useState(false)
 
@@ -522,7 +521,7 @@ export function App() {
     setSavingRules(true)
     setRulesMessage('')
     try {
-      const saved = await apiCall<AgentRules>('/agent-rules', { method: 'PATCH', body: JSON.stringify({ max_fix_attempts: agentRules.maxFixAttempts, requests_per_minute: agentRules.requestsPerMinute, session_days: agentRules.sessionDays }) })
+      const saved = await apiCall<AgentRules>('/agent-rules', { method: 'PATCH', body: JSON.stringify({ max_fix_attempts: agentRules.maxFixAttempts }) })
       setAgentRules(saved)
       setRulesMessage('Rules saved. New ticket runs use these settings.')
     } catch (error) {
@@ -653,10 +652,10 @@ export function App() {
         <div className="nv-nav-wrap">
           <header className="nv-nav">
             <BrandLogo onClick={() => navigate('landing')} />
-            <nav className="hidden md:flex items-center gap-7 text-[13px] text-stone-300">
-              <a href="#how" className="hover:text-white transition-colors">
-                How it works
-              </a>
+            <nav className="hidden md:flex items-center gap-5 text-[13px] text-stone-300">
+              <a href="#how" className="hover:text-white transition-colors">How it works</a>
+              <a href="#fixes" className="hover:text-white transition-colors">What it can fix</a>
+              <a href="#safety" className="hover:text-white transition-colors">Safety</a>
               <button
                 type="button"
                 onClick={() => navigate('board')}
@@ -694,6 +693,8 @@ export function App() {
               >
                 How it works
               </a>
+              <a href="#fixes" onClick={() => setNavOpen(false)} className="px-2 py-1.5 hover:text-white">What it can fix</a>
+              <a href="#safety" onClick={() => setNavOpen(false)} className="px-2 py-1.5 hover:text-white">Safety</a>
               <button
                 type="button"
                 onClick={() => { setAuthMode('signin'); navigate('auth') }}
@@ -775,7 +776,9 @@ export function App() {
         <section className="max-w-[1440px] mx-auto px-5 mt-12">
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
             {[
-              { stat: '< 45s', label: 'Average fix-to-PR time' },
+              usage?.averageFixToPrSeconds !== null && usage?.averageFixToPrSeconds !== undefined
+                ? { stat: usage.averageFixToPrSeconds < 45 ? '< 45s' : `${Math.round(usage.averageFixToPrSeconds)}s`, label: 'Average fix-to-PR time' }
+                : { stat: 'Human review', label: 'on every PR' },
               { stat: '100%', label: 'Isolated Docker container runs' },
               { stat: '3 max', label: 'Fix attempts per ticket' },
               { stat: '0', label: 'Direct pushes to main' },
@@ -791,6 +794,21 @@ export function App() {
                 </div>
               </div>
             ))}
+          </div>
+        </section>
+
+        <section id="fixes" className="max-w-[1440px] mx-auto px-5 py-16 scroll-mt-24">
+          <div className="text-center max-w-2xl mx-auto mb-9">
+            <div className="nv-eyebrow nv-eyebrow-light mb-4"><span className="nv-dot" />What it can fix</div>
+            <h2 className="nv-serif text-3xl sm:text-4xl text-[#171a1c]">Small website changes, <span className="nv-serif-italic">ready to review.</span></h2>
+          </div>
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            {[
+              ['Update content', 'Change a footer year, phone number, link, or short piece of copy.'],
+              ['Tidy a layout', 'Adjust spacing, alignment, or a small responsive detail.'],
+              ['Fix a visual detail', 'Correct a color, button label, or image reference.'],
+              ['Add a small file', 'Create a new file when your ticket clearly asks for one.'],
+            ].map(([title, description]) => <article key={title} className="rounded-2xl border border-[#e5e8e9] bg-white p-5"><span className="nv-dot" /><h3 className="mt-4 text-sm font-semibold text-[#202629]">{title}</h3><p className="mt-2 text-xs leading-relaxed text-[#687175]">{description}</p></article>)}
           </div>
         </section>
 
@@ -838,6 +856,16 @@ export function App() {
                 </div>
               </div>
             ))}
+          </div>
+        </section>
+
+        <section id="safety" className="max-w-[1440px] mx-auto px-5 pb-16 scroll-mt-24">
+          <div className="rounded-3xl border border-[#e5e8e9] bg-[#f7f8f8] px-6 py-9 sm:px-10 sm:py-12">
+            <div className="nv-eyebrow nv-eyebrow-light mb-4"><span className="nv-dot" />Safety by default</div>
+            <div className="grid gap-6 md:grid-cols-[.8fr_1.2fr] md:items-end">
+              <div><h2 className="nv-serif text-3xl sm:text-4xl leading-tight text-[#171a1c]">You stay in <span className="nv-serif-italic">control.</span></h2><p className="mt-3 max-w-md text-sm leading-relaxed text-[#687175]">Every change is checked and handed back as a pull request for your review.</p></div>
+              <div className="grid gap-3 sm:grid-cols-2"><div className="rounded-xl border border-[#e5e8e9] bg-white p-4 text-xs text-[#42494d]">The agent works on a new branch.</div><div className="rounded-xl border border-[#e5e8e9] bg-white p-4 text-xs text-[#42494d]">Build and tests must pass before a PR opens.</div><div className="rounded-xl border border-[#e5e8e9] bg-white p-4 text-xs text-[#42494d]">It asks you when a request is unclear.</div><div className="rounded-xl border border-[#e5e8e9] bg-white p-4 text-xs text-[#42494d]">You decide whether to merge the PR.</div></div>
+            </div>
           </div>
         </section>
 
@@ -940,12 +968,9 @@ export function App() {
 
         {/* Workspace Navigation */}
         <aside className={`absolute inset-y-0 left-0 z-40 flex h-full min-h-0 w-[268px] flex-col overflow-y-auto overscroll-contain border-r border-[#e5e8e9] bg-[#f7f8f8] px-4 py-5 [scrollbar-width:thin] transition-transform duration-200 md:static md:h-full md:overflow-y-auto ${sidebarOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'}`}>
-            <button type="button" onClick={() => navigate('landing')} aria-label="Go to Fixwell landing page" className="mb-6 flex items-center gap-3 rounded-xl border-0 bg-transparent px-2 py-1 text-left cursor-pointer hover:bg-white/70 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#171a1c]">
+          <button type="button" onClick={() => navigate('landing')} aria-label="Go to Fixwell landing page" className="mb-3 flex items-center gap-3 rounded-xl border-0 bg-transparent px-2 py-1 text-left cursor-pointer hover:bg-white/70 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#171a1c]">
             <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-[#171a1c] text-white"><PanelsTopLeft size={17} /></span>
             <span className="min-w-0"><span className="block text-sm font-semibold tracking-[-0.02em] text-[#202629]">fixwell<span className="text-[#171a1c]">.</span></span><span className="mt-0.5 block text-[10px] text-[#8b9295]">Fixes, ready for review</span></span>
-          </button>
-          <button type="button" onClick={() => openWorkspaceSection('overview', 'All')} className="mb-4 flex w-full shrink-0 items-center gap-2.5 rounded-xl border border-[#e4e7e8] bg-white px-3 py-2.5 text-left shadow-[0_1px_2px_rgba(20,24,28,.03)] transition-colors hover:border-[#cfd5d8] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#171a1c]">
-            <span className="grid h-7 w-7 place-items-center rounded-lg bg-[#f0f1f2] text-[10px] font-semibold text-[#41494d]">{(account?.name || 'U')[0].toUpperCase()}</span><div className="min-w-0 flex-1"><div className="truncate text-[11px] font-semibold text-[#30383b]">{account?.name || 'My workspace'}</div><div className="text-[10px] text-[#8b9295]">Personal workspace</div></div><ArrowRight size={13} className="text-[#9aa0a2]" />
           </button>
           <button type="button" onClick={() => navigate('new')} className="mb-6 flex h-10 w-full shrink-0 items-center justify-center gap-2 rounded-xl border-0 bg-[#171a1c] text-xs font-semibold text-white shadow-[0_3px_8px_rgba(23,26,28,.12)] transition-colors hover:bg-[#30373a] cursor-pointer"><Plus size={15} /> Create ticket</button>
 
@@ -967,8 +992,14 @@ export function App() {
             </button> })}
           </div>
           <div className="mt-auto pt-4 border-t border-[#e5e8e9]">
-            <button type="button" onClick={() => navigate('settings')} className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-xs font-medium border cursor-pointer transition-colors ${page === 'settings' ? 'bg-white border-[#e3e6e7] text-[#202629]' : 'bg-transparent border-transparent text-[#697276] hover:bg-white/70'}`}><ShieldCheck size={15} /><span className="flex-1 text-left">Agent rules</span><ArrowRight size={12} className="text-[#a3aaac]" /></button>
-            <button type="button" onClick={() => navigate('profile')} className="mt-3 flex w-full items-center gap-2.5 rounded-xl border-0 bg-transparent px-2.5 py-2 text-left hover:bg-white/70 cursor-pointer"><span className="grid h-7 w-7 place-items-center rounded-full bg-[#e9ebec] text-[9px] font-bold text-[#4a5357]">{(account?.name || 'U').split(/\s+/).slice(0, 2).map((part) => part[0]).join('').toUpperCase()}</span><div className="min-w-0 flex-1"><div className="truncate text-[10px] font-semibold text-[#485155]">{account?.name}</div><div className="truncate text-[9px] text-[#92999c]">{account?.email}</div></div><UserRound size={13} className="text-[#697276]" /></button>
+            <button type="button" onClick={() => navigate('settings')} className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-xs font-medium border cursor-pointer transition-colors ${page === 'settings' ? 'bg-white border-[#e3e6e7] text-[#202629]' : 'bg-transparent border-transparent text-[#697276] hover:bg-white/70'}`}><ShieldCheck size={15} /><span className="flex-1 text-left">How your agent works</span><ArrowRight size={12} className="text-[#a3aaac]" /></button>
+            <div className="mt-3 flex items-center gap-2">
+              <button type="button" onClick={() => navigate('profile')} aria-label="Open profile" title="Open profile" className="flex min-w-0 flex-1 items-center gap-2.5 rounded-xl border-0 bg-transparent px-2.5 py-2 text-left hover:bg-white/70 cursor-pointer">
+                <span className="grid h-7 w-7 shrink-0 place-items-center rounded-full bg-[#e9ebec] text-[9px] font-bold text-[#4a5357]">{(account?.name || 'U').split(/\s+/).slice(0, 2).map((part) => part[0]).join('').toUpperCase()}</span>
+                <span className="min-w-0 flex-1"><span className="block truncate text-[10px] font-semibold text-[#485155]">{account?.name}</span><span className="block truncate text-[9px] text-[#92999c]">{account?.email}</span></span>
+              </button>
+              <button type="button" onClick={() => { if (window.confirm('Sign out of Fixwell?')) void handleLogout() }} aria-label="Sign out" title="Sign out" className="grid h-8 w-8 shrink-0 place-items-center rounded-lg border border-transparent bg-transparent text-[#697276] hover:border-[#dfe3e5] hover:bg-white hover:text-[#171a1c] cursor-pointer"><LogOut size={14} /></button>
+            </div>
           </div>
         </aside>
         {/* Center Main Workspace (#FFFFFF) */}
@@ -1283,26 +1314,30 @@ export function App() {
               <div className="mt-5 flex justify-end"><button type="button" onClick={handleLogout} className="inline-flex items-center gap-2 rounded-xl border border-[#dfe3e5] bg-white px-4 py-2.5 text-xs font-semibold text-[#42494d] cursor-pointer"><LogOut size={14} /> Sign out</button></div>
             </div>
           )}
-          {/* Agent Rules */}
+          {/* How your agent works */}
           {page === 'settings' && (
-            <div className="w-full max-w-[980px] mx-auto px-4 sm:px-8 py-7 sm:py-10">
+            <div className="w-full max-w-[860px] mx-auto px-4 sm:px-8 py-7 sm:py-10">
               <button type="button" onClick={() => navigate('board')} className="mb-6 inline-flex items-center gap-2 border-0 bg-transparent p-0 text-xs font-medium text-[#727c80] hover:text-[#171a1c] cursor-pointer"><ArrowLeft size={14} /> Back to overview</button>
-              <div className="mb-7"><div className="mb-2 text-[10px] font-semibold uppercase tracking-[.14em] text-[#8b9295]">Workspace settings</div><h1 className="nv-serif text-3xl text-[#171a1c]">Agent <span className="nv-serif-italic">rules.</span></h1><p className="mt-2 text-sm text-[#687175]">Tune safe behavior for your account. Updates apply to new runs.</p></div>
+              <div className="mb-7"><div className="mb-2 text-[10px] font-semibold uppercase tracking-[.14em] text-[#8b9295]">A careful process</div><h1 className="nv-serif text-3xl text-[#171a1c]">How your agent <span className="nv-serif-italic">works.</span></h1><p className="mt-2 text-sm text-[#687175]">A few clear steps keep each website fix safe and reviewable.</p></div>
               {rulesMessage && <div role="status" className="mb-5 rounded-xl border border-[#dfe3e5] bg-[#f1f2f3] px-4 py-3 text-xs text-[#42494d]">{rulesMessage}</div>}
-              <div className="grid gap-5 lg:grid-cols-[minmax(0,1.15fr)_minmax(260px,.85fr)]">
-                <form onSubmit={saveAgentRules} className="rounded-2xl border border-[#dfe3e5] bg-white p-5 sm:p-6 shadow-[0_4px_18px_rgba(30,38,42,.04)]">
-                  <h2 className="text-sm font-semibold text-[#202629]">Run behavior</h2>
-                  <label className="mt-5 block text-xs font-semibold text-[#42494d]">Maximum fix attempts <span className="font-normal text-[#8b9295]">(1–3)</span><select value={agentRules.maxFixAttempts} onChange={(event) => setAgentRules({ ...agentRules, maxFixAttempts: Number(event.target.value) })} className="mt-2 h-11 w-full rounded-xl border border-[#dfe3e5] bg-[#f7f8f8] px-3.5 text-sm text-[#252b2e] outline-none focus:border-[#171a1c]"><option value={1}>1 attempt</option><option value={2}>2 attempts</option><option value={3}>3 attempts</option></select></label>
-                  <label className="mt-4 block text-xs font-semibold text-[#42494d]">Signed-in account request limit <span className="font-normal text-[#8b9295]">(40–300 per minute)</span><input type="number" min={40} max={300} value={agentRules.requestsPerMinute} onChange={(event) => setAgentRules({ ...agentRules, requestsPerMinute: Number(event.target.value) })} className="mt-2 h-11 w-full rounded-xl border border-[#dfe3e5] bg-[#f7f8f8] px-3.5 text-sm text-[#252b2e] outline-none focus:border-[#171a1c]" /></label>
-                  <label className="mt-4 block text-xs font-semibold text-[#42494d]">Session lifetime for future logins <span className="font-normal text-[#8b9295]">(1–30 days)</span><input type="number" min={1} max={30} value={agentRules.sessionDays} onChange={(event) => setAgentRules({ ...agentRules, sessionDays: Number(event.target.value) })} className="mt-2 h-11 w-full rounded-xl border border-[#dfe3e5] bg-[#f7f8f8] px-3.5 text-sm text-[#252b2e] outline-none focus:border-[#171a1c]" /></label>
-                  <div className="mt-4 rounded-xl border border-[#e5e8e9] bg-[#f7f8f8] p-4 text-xs leading-relaxed text-[#687175]"><strong className="text-[#252b2e]">Locked safety rules</strong><ul className="mt-2 list-disc space-y-1 pl-5"><li>Read a file before editing. Create a file only when the ticket explicitly asks; never change tests, package files, or <code>.github/</code>.</li><li>Use only the eight listed tools; no general shell access.</li><li>Build and tests must pass before a pull request is opened.</li><li>Changes go to a new branch; never merge or push to the default branch.</li></ul></div>
-                  <button type="submit" disabled={savingRules} className="mt-5 inline-flex h-10 items-center justify-center gap-2 rounded-xl bg-[#171a1c] px-4 text-xs font-semibold text-white border-0 cursor-pointer hover:bg-[#303438] disabled:opacity-60">{savingRules ? 'Saving…' : 'Save and apply rules'} <ArrowRight size={13} /></button>
-                </form>
-                <div className="space-y-5">
-                  <section className="rounded-2xl border border-[#dfe3e5] bg-white p-5 sm:p-6"><h2 className="text-sm font-semibold text-[#202629]">Account security</h2><p className="mt-1 text-xs leading-relaxed text-[#687175]">JWT is stored in an httpOnly cookie and checked against a revocable database session tied to your account.</p><div className="mt-4 rounded-xl bg-[#f7f8f8] px-3.5 py-3"><div className="text-[10px] font-semibold uppercase tracking-wide text-[#8b9295]">Per-user session</div><div className="mt-1 text-xs text-[#252b2e]">{agentRules.sessionDays} days for future logins · {agentRules.requestsPerMinute} requests per minute</div></div><p className="mt-3 text-[10px] leading-relaxed text-[#8b9295]">Requests are counted per signed-in user. Sign-up and login attempts have a separate IP limit. The current session keeps its original expiry; the selected duration applies next time you sign in.</p></section>
-                  <section className="rounded-2xl border border-[#dfe3e5] bg-[#f1f2f3] p-5"><h2 className="text-xs font-semibold text-[#252b2e]">Agent tool allowlist</h2><p className="mt-2 text-[11px] leading-relaxed text-[#687175]"><code>search</code> · <code>read_file</code> · <code>edit_file</code> · <code>create_file</code> · <code>run_build</code> · <code>run_tests</code> · <code>ask_question</code> · <code>finish</code></p><p className="mt-2 text-[10px] leading-relaxed text-[#8b9295]">The agent can create a new file only when your ticket explicitly asks for one. Existing files cannot be overwritten with this tool.</p></section>
-                </div>
+              <div className="mb-5 grid gap-3 sm:grid-cols-2">
+                {[
+                  ['Reads before changing', 'It looks through your website files first so it understands what is there.'],
+                  ['Tests every fix', 'It checks the build and tests before asking you to review the change.'],
+                  ['Asks when unsure', 'If your request could mean more than one thing, it asks you first.'],
+                  ['You approve every change', 'It opens a pull request for you. You decide what happens next.'],
+                ].map(([title, description]) => <section key={title} className="rounded-2xl border border-[#dfe3e5] bg-white p-5"><span className="grid h-8 w-8 place-items-center rounded-xl bg-[#f1f2f3] text-[#30383b]"><CheckCircle2 size={16} /></span><h2 className="mt-4 text-sm font-semibold text-[#202629]">{title}</h2><p className="mt-1.5 text-xs leading-relaxed text-[#687175]">{description}</p></section>)}
               </div>
+              <form onSubmit={saveAgentRules} className="rounded-2xl border border-[#dfe3e5] bg-white p-5 sm:p-6 shadow-[0_4px_18px_rgba(30,38,42,.04)]">
+                <h2 className="text-sm font-semibold text-[#202629]">Retry attempts if a check fails</h2>
+                <p className="mt-1 text-xs leading-relaxed text-[#687175]">Choose how many times the agent may try again after a build or test failure.</p>
+                <label className="mt-4 block text-xs font-semibold text-[#42494d]">Number of attempts <span className="font-normal text-[#8b9295]">(1–3)</span><select aria-label="Retry attempts if a check fails" value={agentRules.maxFixAttempts} onChange={(event) => setAgentRules({ ...agentRules, maxFixAttempts: Number(event.target.value) })} className="mt-2 h-11 w-full max-w-xs rounded-xl border border-[#dfe3e5] bg-[#f7f8f8] px-3.5 text-sm text-[#252b2e] outline-none focus:border-[#171a1c]"><option value={1}>1 attempt</option><option value={2}>2 attempts</option><option value={3}>3 attempts</option></select></label>
+                <button type="submit" disabled={savingRules} className="mt-5 inline-flex h-10 items-center justify-center gap-2 rounded-xl bg-[#171a1c] px-4 text-xs font-semibold text-white border-0 cursor-pointer hover:bg-[#303438] disabled:opacity-60">{savingRules ? 'Saving…' : 'Save'} <ArrowRight size={13} /></button>
+              </form>
+              <section className="mt-5 rounded-2xl border border-[#dfe3e5] bg-[#f7f8f8] p-5 sm:p-6">
+                <h2 className="text-sm font-semibold text-[#202629]">What it will never do</h2>
+                <ul className="mt-3 grid gap-2 text-xs text-[#566064] sm:grid-cols-2"><li className="rounded-xl border border-[#e5e8e9] bg-white px-3 py-3">Merge a pull request</li><li className="rounded-xl border border-[#e5e8e9] bg-white px-3 py-3">Change your main branch</li><li className="rounded-xl border border-[#e5e8e9] bg-white px-3 py-3">Edit tests</li><li className="rounded-xl border border-[#e5e8e9] bg-white px-3 py-3">Edit project settings files</li></ul>
+              </section>
             </div>
           )}
           {account && <div className="xl:hidden border-t border-[#e5e8e9] bg-[#fbfcfc] p-4 sm:p-5"><div className="mx-auto max-w-[1180px]"><UsagePerformance usage={usage} error={usageError} /></div></div>}

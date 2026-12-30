@@ -370,10 +370,7 @@ def user_preferences_json(db: Session, user: User):
     if not preference:
         preference = UserPreferences(user_id=user.id, max_fix_attempts=3, requests_per_minute=60)
         db.add(preference); db.commit(); db.refresh(preference)
-    return {"maxFixAttempts": preference.max_fix_attempts,
-            "requestsPerMinute": preference.requests_per_minute,
-            "authMode": "JWT in an httpOnly cookie, backed by revocable per-user database sessions",
-            "sessionDays": preference.session_days}
+    return {"maxFixAttempts": preference.max_fix_attempts}
 
 
 @app.get("/api/agent-rules")
@@ -388,8 +385,6 @@ def update_agent_rules(payload: AgentPreferencesUpdate, user: User = Depends(req
         preference = UserPreferences(user_id=user.id)
         db.add(preference)
     preference.max_fix_attempts = payload.max_fix_attempts
-    preference.requests_per_minute = payload.requests_per_minute
-    preference.session_days = payload.session_days
     db.commit()
     return user_preferences_json(db, user)
 
@@ -445,10 +440,14 @@ def usage_performance(user: User = Depends(require_user), db: Session = Depends(
     finished = [run for run in runs if run.status in {"PR opened", "Failed"} and run.finished_at]
     successful = sum(run.status == "PR opened" for run in finished)
     durations = []
+    pr_durations = []
     for run in finished:
         started_at, finished_at = utc_datetime(run.created_at), utc_datetime(run.finished_at)
         if started_at and finished_at and finished_at >= started_at:
-            durations.append((finished_at - started_at).total_seconds())
+            duration = (finished_at - started_at).total_seconds()
+            durations.append(duration)
+            if run.status == "PR opened":
+                pr_durations.append(duration)
 
     reasons = {
         "Build failed": sum((run.build_result or "").lower() == "failed" for run in runs),
@@ -467,6 +466,7 @@ def usage_performance(user: User = Depends(require_user), db: Session = Depends(
         "successfulRuns": successful,
         "finishedRuns": len(finished),
         "averageDurationSeconds": round(sum(durations) / len(durations), 1) if durations else None,
+        "averageFixToPrSeconds": round(sum(pr_durations) / len(pr_durations), 1) if pr_durations else None,
         "topFailureReasons": failure_reasons,
         "modelUsed": model_used,
         "fallbackTakeovers": fallback_takeovers if steps else None,
