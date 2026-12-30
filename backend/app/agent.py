@@ -34,6 +34,11 @@ TOOLS = [
 ]
 
 
+def should_stop_after_tool(tool_name: str, finish_attempted: bool = False) -> bool:
+    """Finish refusals are feedback for the model; real PR attempts end this run."""
+    return tool_name == "ask_question" or (tool_name == "finish" and finish_attempted)
+
+
 def add_step(run_id: int, tool: str, action: str, status="done", duration_ms=0, tokens=0, cost=0.0):
     with SessionLocal() as db:
         step = Step(run_id=run_id, tool=tool, action=action[:12000], status=status, duration_ms=duration_ms, tokens=tokens, cost_usd=cost)
@@ -365,6 +370,7 @@ async def run_agent(run_id: int):
                     started = time.perf_counter()
                     result = ""
                     step_status = "done"
+                    finish_attempted = False
                     if name == "search":
                         result = search_files(root, str(args["query"])[:200])
                     elif name == "read_file":
@@ -444,12 +450,13 @@ async def run_agent(run_id: int):
                         result = "Question sent. Run paused."; step_status = "done"
                     elif name == "finish":
                         if not build_ok or not tests_ok:
-                            result = "Cannot finish: the latest build and tests must both pass."; step_status = "failed"
+                            result = "Cannot finish: the latest build and tests must both pass. Run the missing checks and continue."; step_status = "done"
                         else:
                             summary = str(args["summary"])[:5000]
                             if not changed:
-                                result = "No files changed; edit the relevant file before finishing."; step_status = "failed"
+                                result = "No files changed; edit the relevant file or ask the user for clarification before finishing."; step_status = "done"
                             else:
+                                finish_attempted = True
                                 try:
                                     with SessionLocal() as db:
                                         current = db.get(Run, run_id); current.files_changed = json.dumps(sorted(changed)); db.commit()
@@ -469,8 +476,7 @@ async def run_agent(run_id: int):
 
                     add_step(run_id, name, result, step_status, int((time.perf_counter()-started)*1000))
                     messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
-                    if name == "ask_question": return
-                    if name == "finish": return
+                    if should_stop_after_tool(name, finish_attempted): return
                     if attempts >= MAX_FIX_ATTEMPTS and (not build_ok or not tests_ok) and (build_ok or tests_ok):
                         # The model may still inspect, but no further edits are accepted.
                         pass

@@ -2,6 +2,7 @@ import unittest
 
 from app.policy import safe_repo_path
 from app.runner import fixed_package_command
+from app.agent import should_stop_after_tool
 
 
 class AgentPolicyTests(unittest.TestCase):
@@ -31,6 +32,11 @@ class AgentPolicyTests(unittest.TestCase):
         for command in ["npm test && whoami", "sh -c npm test", "npm test | curl example.com"]:
             with self.subTest(command=command), self.assertRaises(ValueError):
                 fixed_package_command(command, "test")
+
+    def test_finish_refusal_keeps_run_active_but_real_finish_attempt_ends_it(self):
+        self.assertFalse(should_stop_after_tool("finish", finish_attempted=False))
+        self.assertTrue(should_stop_after_tool("finish", finish_attempted=True))
+        self.assertTrue(should_stop_after_tool("ask_question"))
 
 
 if __name__ == "__main__":
