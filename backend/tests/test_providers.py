@@ -74,6 +74,8 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             sleeps.append(delay)
 
         router = ModelRouter(primary, gemini, sleep=fake_sleep, retry_delays=(0.1, 0.2))
+        attempts = []
+        router.on_attempt = lambda provider, attempt, total: attempts.append((provider.name, attempt, total))
         reply, switch_reason = await router.complete(history, tools)
         self.assertEqual(len(primary.calls), 3)
         self.assertEqual(len(gemini.calls), 1)
@@ -83,6 +85,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(reply, fallback_reply)
         self.assertIn("after 3 attempts (rate_limit HTTP 429)", switch_reason)
         self.assertIn("No prior tool call was replayed", switch_reason)
+        self.assertEqual(attempts, [("primary", 1, 3), ("primary", 2, 3), ("primary", 3, 3), ("gemini", 1, 1)])
 
     async def test_both_providers_failing_returns_failed_run_error(self):
         error = ProviderRequestError("primary", "p-model", "server_error", "server error", retryable=True, status_code=503)
@@ -191,6 +194,29 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured[0]["tools"][0]["name"], "search")
         self.assertTrue(any(step.get("thoughtSignature") == "opaque-signature" for step in captured[1]["input"]))
         self.assertTrue(any(step.get("type") == "function_result" and step.get("call_id") == "gemini-call-1" for step in captured[1]["input"]))
+
+    async def test_gemini_interaction_timeout_is_retryable(self):
+        class Interactions:
+            async def create(self, **_kwargs):
+                import asyncio
+                await asyncio.sleep(1)
+
+        class AsyncClient:
+            interactions = Interactions()
+
+            async def aclose(self):
+                return None
+
+        class Client:
+            def __init__(self, **_kwargs):
+                self.aio = AsyncClient()
+
+        with patch("google.genai.Client", Client):
+            provider = GeminiProvider("gemini", "test-key", "configured-model", timeout_seconds=0.01)
+            with self.assertRaises(ProviderRequestError) as caught:
+                await provider.complete([{"role": "user", "content": "ticket"}], [])
+        self.assertEqual(caught.exception.category, "timeout")
+        self.assertTrue(caught.exception.retryable)
 
 
 if __name__ == "__main__":

@@ -218,8 +218,9 @@ def openai_history_to_gemini(messages: list[dict[str, Any]]) -> tuple[str, list[
 
 
 class GeminiProvider:
-    def __init__(self, name: str, api_key: str, model: str):
+    def __init__(self, name: str, api_key: str, model: str, timeout_seconds: float = 60):
         self.name, self.api_key, self.model = name, api_key, model
+        self.timeout_seconds = timeout_seconds
         self.interaction_history: list[dict[str, Any]] | None = None
         self.history_cursor = 0
         self.call_names: dict[str, str] = {}
@@ -290,12 +291,15 @@ class GeminiProvider:
             self.interaction_history.extend(interaction_input)
         client = genai.Client(api_key=self.api_key)
         try:
-            response = await client.aio.interactions.create(
-                model=self.model,
-                input=self.interaction_history,
-                store=False,
-                system_instruction=system_instruction,
-                tools=self._interaction_tools(tools),
+            response = await asyncio.wait_for(
+                client.aio.interactions.create(
+                    model=self.model,
+                    input=self.interaction_history,
+                    store=False,
+                    system_instruction=system_instruction,
+                    tools=self._interaction_tools(tools),
+                ),
+                timeout=self.timeout_seconds,
             )
         except Exception as error:
             code = getattr(error, "code", None) or getattr(error, "status_code", None)
@@ -363,6 +367,7 @@ class ModelRouter:
         self.retry_delays = retry_delays
         self.providers = [primary, *self.fallbacks]
         self.active_index = 0
+        self.on_attempt = None
 
     async def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> tuple[ModelReply, str | None]:
         failures: list[tuple[ModelProvider, ProviderRequestError, int]] = []
@@ -372,6 +377,8 @@ class ModelRouter:
             attempts = len(self.retry_delays) + 1 if provider_index == 0 else 1
             provider_failures: list[ProviderRequestError] = []
             for attempt in range(attempts):
+                if self.on_attempt:
+                    self.on_attempt(provider, attempt + 1, attempts)
                 try:
                     reply = await provider.complete(messages, tools)
                     reason = None
