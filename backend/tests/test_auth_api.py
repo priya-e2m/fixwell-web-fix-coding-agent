@@ -29,9 +29,10 @@ class AuthApiTests(unittest.TestCase):
         first = one.post("/api/auth/signup", json={"name": "Priya", "email": "one@example.test", "password": "a-long-password-1"})
         self.assertEqual(first.status_code, 201, first.text)
         self.assertIn("httponly", first.headers.get("set-cookie", "").lower())
-        self.assertEqual(len(one.get("/api/repositories").json()), 2)
+        self.assertEqual(one.get("/api/repositories").json(), [])
         with SessionLocal() as db:
             db.add(GithubInstallation(user_id=first.json()["id"], installation_id=431, account_login="priya", account_type="User"))
+            db.add(Repository(user_id=first.json()["id"], name="priya/site", github_url="https://github.com/priya/site", github_repo_id=431, default_branch="main", build_command="npm run build", test_command="npm test", local_path=None, is_available=True))
             db.commit()
         managed = one.get("/api/github/manage")
         self.assertEqual(managed.status_code, 200, managed.text)
@@ -41,9 +42,9 @@ class AuthApiTests(unittest.TestCase):
         with patch("app.main.sync_user_repositories", new_callable=AsyncMock, return_value=allowed):
             refreshed = one.post("/api/github/refresh")
         self.assertEqual(refreshed.status_code, 200, refreshed.text)
-        self.assertEqual(refreshed.json()["count"], 2)
+        self.assertEqual(refreshed.json()["count"], 1)
         seeded = one.get("/api/tickets").json()
-        self.assertEqual(len(seeded), 10)
+        self.assertEqual(seeded, [])
         repo_id = one.get("/api/repositories").json()[0]["id"]
         created = one.post("/api/tickets", json={"title": "Account scoped ticket", "description": "A ticket owned by the first account.", "repository_id": repo_id})
         self.assertEqual(created.status_code, 201, created.text)
@@ -95,7 +96,7 @@ class AuthApiTests(unittest.TestCase):
         self.assertEqual(connect.status_code, 200, connect.text)
         self.assertIn("https://github.com/apps/fixwell-demo/installations/new?state=", connect.json()["url"])
         self.assertEqual(client.post("/api/tickets", json={
-            "title": "Blocked without a connected repo", "description": "A fresh account cannot use a local demo repo.",
+            "title": "Blocked without a connected repo", "description": "A fresh account cannot create a ticket before connecting a repository.",
             "repository_id": 1,
         }).status_code, 422)
 

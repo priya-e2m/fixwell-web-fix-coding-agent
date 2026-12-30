@@ -3,7 +3,6 @@ import base64
 import json
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 import time
@@ -106,21 +105,10 @@ def ticket_and_run(run_id: int):
         return ticket, run, repository
 
 
-def local_repo(repository: Repository) -> Path | None:
-    local_roots = {"marketing-site": "northstar / marketing-site", "storefront": "northstar / storefront"}
-    if repository.local_path and local_roots.get(repository.local_path) == repository.name:
-        return Path("/app/demo_websites") / repository.local_path
-    return None
-
-
 async def prepare_repo(repository: Repository, destination: Path):
-    demo = local_repo(repository)
-    if demo:
-        shutil.copytree(demo, destination, ignore=shutil.ignore_patterns("node_modules", ".git"))
-        return
     match = re.fullmatch(r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?", (repository.github_url or "").strip().rstrip("/"), re.I)
     if not match:
-        raise ValueError("This repository has no valid GitHub URL or configured local demo path.")
+        raise ValueError("This repository has no valid GitHub URL.")
     owner, name = match.groups()
     branch = repository.default_branch.strip()
     if not branch or branch.startswith("-") or ".." in branch or branch.endswith("/"):
@@ -151,8 +139,6 @@ async def prepare_repo(repository: Repository, destination: Path):
 
 
 async def repository_token(repository: Repository) -> str:
-    if repository.local_path:
-        return ""
     if not repository.user_id:
         raise RuntimeError("This repository is not connected to a Fixwell user.")
     with SessionLocal() as db:
@@ -201,9 +187,6 @@ def search_files(root: Path, query: str):
 
 
 async def open_pull_request(ticket: Ticket, run: Run, repository: Repository, summary: str, files: list[str], root: Path):
-    demo = local_repo(repository)
-    if demo:
-        raise RuntimeError("Demo repositories are local fixtures and have no GitHub remote. Connect a real GitHub repository to open a PR.")
     match = re.fullmatch(r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?", (repository.github_url or "").strip().rstrip("/"), re.I)
     if not match:
         raise RuntimeError("Repository is not a GitHub owner/repository.")

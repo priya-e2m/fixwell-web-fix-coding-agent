@@ -20,10 +20,6 @@ OpenAI Chat Completions function calling is used with `gpt-5.4-mini` by default.
 
 The GitHub API creates blobs, a tree, a commit, a branch, then a PR targeting `main` (or `master` if `main` is absent). It never invokes a merge endpoint. Without a GitHub token or a GitHub repository, verification may pass but the ticket reports failure and no PR record is written.
 
-## Local demo repositories
-
-The two `demo_websites` fixtures are dependency-free Node projects so build and tests can run in a network-disabled runner. Their repository rows store `main`, `npm run build`, and `npm test`, and no GitHub URL because the fixtures are local. Demo runs cannot create real GitHub PRs because the fixtures do not have remotes.
-
 ## Deployment boundary
 
 Compose is the supported local runtime. Railway Sandboxes, Vercel/Railway deployment, GitHub App installation flow, authentication, and production secret provisioning require provider accounts and credentials and are not enabled by this local POC.

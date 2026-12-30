@@ -72,7 +72,6 @@ type Repository = {
   defaultBranch: string
   buildCommand: string
   testCommand: string
-  localDemo?: boolean
   isAvailable?: boolean
 }
 
@@ -174,7 +173,7 @@ export function App() {
   const [savingRules, setSavingRules] = useState(false)
 
   const selected = tickets.find((t) => t.id === selectedId) ?? tickets[0] ?? EMPTY_TICKET
-  const ticketRepositories = repositories.filter((repository) => !repository.localDemo && repository.isAvailable !== false)
+  const ticketRepositories = repositories.filter((repository) => repository.isAvailable !== false)
 
   useEffect(() => {
     const onResize = () => {
@@ -245,7 +244,7 @@ export function App() {
           setApiConnected(true)
           setApiError('')
           if (latest.length && (!selectedId || !latest.some((ticket) => ticket.id === selectedId))) setSelectedId(latest[0].id)
-          const ticketRepos = repoList.filter((repo) => !repo.localDemo && repo.isAvailable !== false)
+          const ticketRepos = repoList.filter((repo) => repo.isAvailable !== false)
           setForm((current) => ticketRepos.some((repo) => String(repo.id) === current.repositoryId) ? current : { ...current, repositoryId: String(ticketRepos[0]?.id ?? '') })
         }
       } catch (error) {
@@ -346,7 +345,7 @@ export function App() {
     setRefreshingRepos(true)
     try {
       const result = await apiCall<{ repositories: Repository[]; count: number }>('/github/refresh', { method: 'POST' })
-      setRepositories((current) => [...current.filter((repo) => repo.localDemo), ...result.repositories.filter((repo) => !repo.localDemo)])
+      setRepositories(result.repositories)
       setProfileMessage(`Repository access refreshed. ${result.count} GitHub ${result.count === 1 ? 'repository' : 'repositories'} available.`)
       const guide = await reloadGithubSetup()
       setGithubSetupMessage(guide.hasRepository ? null : { message: 'No repositories are currently allowed. Select at least one in GitHub, then refresh.', action: 'manage' })
@@ -435,7 +434,7 @@ export function App() {
   }
 
   const disconnectGithub = async () => {
-    try { await apiCall('/github/disconnect', { method: 'POST' }); if (account) setAccount({ ...account, githubConnected: false, githubAccount: null }); setRepositories((items) => items.filter((item) => item.localDemo)); setProfileMessage('GitHub disconnected.') }
+    try { await apiCall('/github/disconnect', { method: 'POST' }); if (account) setAccount({ ...account, githubConnected: false, githubAccount: null }); setRepositories([]); setProfileMessage('GitHub disconnected.') }
     catch (error) { setProfileMessage(error instanceof Error ? error.message : 'Could not disconnect GitHub.') }
   }
 
@@ -936,7 +935,7 @@ export function App() {
               <div className="grid xl:grid-cols-[1.35fr_1fr] gap-4">
                 <section className="rounded-2xl border border-[#e6e5e2] bg-white p-4 sm:p-5">
                   <div className="flex items-center justify-between mb-4"><div><h2 className="text-sm font-semibold text-[#171a1c]">Connected repositories</h2><p className="text-xs text-[#81888b] mt-1">Repositories available to this account</p></div><button type="button" onClick={() => navigate('profile')} className="text-xs font-medium text-[#50595d] bg-transparent border-0 cursor-pointer hover:text-[#171a1c]">Manage <ArrowRight size={12} className="inline ml-1" /></button></div>
-                  {repositories.length ? <div className="space-y-2.5">{repositories.slice(0, 5).map((repo) => <div key={repo.id} className="flex min-w-0 items-center gap-3 rounded-xl bg-[#f7f8f8] px-3 py-3"><span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-white text-[#42494d]"><GitBranch size={15} /></span><div className="min-w-0 flex-1"><div className="truncate text-xs font-medium text-[#292f32]">{repo.name}{repo.localDemo ? <span className="ml-2 rounded-md bg-[#e9ebec] px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-[#697276]">Local demo</span> : null}</div><div className="mt-0.5 truncate text-[10px] text-[#81888b]">{repo.defaultBranch} · {repo.githubUrl ? 'GitHub App' : 'Local demo'}</div></div><span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" /></div>)}</div> : <div className="rounded-xl bg-[#f7f8f8] p-4 text-xs text-[#687175]">No repositories are connected yet. Add a GitHub App installation in your profile.</div>}
+                  {repositories.length ? <div className="space-y-2.5">{repositories.slice(0, 5).map((repo) => <div key={repo.id} className="flex min-w-0 items-center gap-3 rounded-xl bg-[#f7f8f8] px-3 py-3"><span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-white text-[#42494d]"><GitBranch size={15} /></span><div className="min-w-0 flex-1"><div className="truncate text-xs font-medium text-[#292f32]">{repo.name}</div><div className="mt-0.5 truncate text-[10px] text-[#81888b]">{repo.defaultBranch} · GitHub App</div></div><span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" /></div>)}</div> : <div className="rounded-xl bg-[#f7f8f8] p-4 text-xs text-[#687175]">No repositories are connected yet. Add a GitHub App installation in your profile.</div>}
                 </section>
                 <section className="rounded-2xl border border-[#e6e5e2] bg-white p-4 sm:p-5">
                   <div className="flex items-center justify-between mb-4"><div><h2 className="text-sm font-semibold text-[#171a1c]">Run health</h2><p className="text-xs text-[#81888b] mt-1">Every change stays reviewable</p></div><ShieldCheck size={17} className="text-[#171a1c]" /></div>
@@ -1116,7 +1115,7 @@ export function App() {
               <div className="mb-7"><div className="flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[.14em] text-[#8b9295] mb-2"><span className="w-2 h-2 rounded-full bg-[#171a1c]" /> New request</div><h1 className="text-[28px] sm:text-[36px] font-semibold tracking-[-.045em] text-[#171a1c]">What should we <span className="text-[#171a1c]">fix?</span></h1><p className="mt-2 text-sm text-[#687175]">Give the agent the context it needs. If anything is unclear, it will ask before editing.</p></div>
               <div className="grid lg:grid-cols-[minmax(0,1.45fr)_minmax(250px,.8fr)] gap-5 items-start">
                 <form onSubmit={handleCreateTicket} className="rounded-2xl border border-[#dfe3e5] bg-[#ffffff] p-5 sm:p-7 shadow-[0_4px_18px_rgba(30,38,42,.04)]">
-                  {!ticketRepositories.length && <div className="mb-5 rounded-xl border border-[#dfe3e5] bg-[#f1f2f3] p-4"><div className="text-xs font-semibold text-[#252b2e]">Connect a GitHub repository first</div><p className="mb-3 mt-1 text-[11px] leading-relaxed text-[#687175]">Tickets can only run against a repository you allowed in the GitHub App. Your local demo repositories are not available for new tickets.</p><button type="button" onClick={() => navigate('board')} className="rounded-xl bg-[#171a1c] px-3.5 py-2.5 text-xs font-semibold text-white border-0 cursor-pointer">Set up GitHub <ArrowRight size={13} className="ml-1 inline" /></button></div>}
+                  {!ticketRepositories.length && <div className="mb-5 rounded-xl border border-[#dfe3e5] bg-[#f1f2f3] p-4"><div className="text-xs font-semibold text-[#252b2e]">Connect a GitHub repository first</div><p className="mb-3 mt-1 text-[11px] leading-relaxed text-[#687175]">Tickets can only run against a repository you allowed in the GitHub App.</p><button type="button" onClick={() => navigate('board')} className="rounded-xl bg-[#171a1c] px-3.5 py-2.5 text-xs font-semibold text-white border-0 cursor-pointer">Set up GitHub <ArrowRight size={13} className="ml-1 inline" /></button></div>}
                   {formError && <div className="mb-5 p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800">{formError}</div>}
                   <div className="mb-5"><label className="block text-xs font-semibold text-[#252b2e] mb-2">Ticket title <span className="text-[#171a1c]">*</span></label><input value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} placeholder="e.g. Update the footer copyright year" className="w-full h-12 px-4 rounded-xl border border-[#e4e7e8] bg-[#f7f8f8] text-sm text-[#171a1c] placeholder:text-[#9aa1a4] focus:outline-none focus:border-[#171a1c] focus:bg-white transition-colors" /><div className="mt-1.5 text-[10px] text-[#8b9295]">A short, specific summary works best.</div></div>
                   <div className="mb-5"><label className="block text-xs font-semibold text-[#252b2e] mb-2">What needs changing? <span className="text-[#171a1c]">*</span></label><textarea value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} placeholder="Describe the current behavior and the result you expect…" rows={6} className="w-full p-4 rounded-xl border border-[#e4e7e8] bg-[#f7f8f8] text-sm leading-relaxed text-[#171a1c] placeholder:text-[#9aa1a4] focus:outline-none focus:border-[#171a1c] focus:bg-white transition-colors resize-y" /><div className="mt-1.5 flex flex-col gap-1 text-[10px] text-[#8b9295] sm:flex-row sm:justify-between"><span>Include the page or component if you know it.</span><span>{form.description.length} characters</span></div></div>
@@ -1164,9 +1163,9 @@ export function App() {
                     <p className="mt-2 text-[10px] text-[#858d90]">Paste a GitHub repository URL. It must be allowed by your GitHub App installation.</p>
                     {repoAddMessage && <div role="status" className="mt-3 rounded-lg border border-[#dfe3e5] bg-white px-3 py-2.5 text-xs text-[#42494d]">{repoAddMessage}{repoAccessUrl && <a href={repoAccessUrl} target="_blank" rel="noreferrer" className="ml-1 inline-flex items-center gap-1 font-semibold text-[#171a1c] underline underline-offset-2">Give access on GitHub <ExternalLink size={12} /></a>}</div>}
                   </form>
-                  {!account?.githubConnected && <p className="mt-4 rounded-xl bg-[#f1f2f3] px-3.5 py-3 text-xs text-[#687175]">Connect an installation to list repositories you allowed. Demo repositories remain available for local runs.</p>}
+                  {!account?.githubConnected && <p className="mt-4 rounded-xl bg-[#f1f2f3] px-3.5 py-3 text-xs text-[#687175]">Connect an installation to list repositories you allowed.</p>}
                   <p className="mt-4 rounded-xl bg-[#f7f8f8] px-3.5 py-3 text-xs leading-relaxed text-[#687175]">Build and test commands tell the agent how to check each repository before it opens a pull request. The defaults are used automatically; edit them only if this repository uses different commands, then save.</p>
-                  <div className="mt-5 space-y-3">{repositories.filter((repository) => !repository.localDemo).map((repository) => {
+                  <div className="mt-5 space-y-3">{repositories.map((repository) => {
                     const draft = repoDrafts[repository.id] || { branch: repository.defaultBranch, build: repository.buildCommand, test: repository.testCommand }
                     return <div key={repository.id} className="rounded-xl border border-[#e5e8e9] p-4">
                       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -1179,7 +1178,7 @@ export function App() {
                         <label className="grid gap-1.5 text-[10px] font-medium text-[#687175]">Test command<input aria-label={`${repository.name} test command`} value={draft.test} onChange={(event) => setRepoDrafts({ ...repoDrafts, [repository.id]: { ...draft, test: event.target.value } })} placeholder="npm test" className="h-10 min-w-0 rounded-lg border border-[#e5e8e9] bg-[#f7f8f8] px-3 text-[11px] text-[#252b2e]" /></label>
                       </div>
                     </div>
-                  })}{repositories.filter((repository) => !repository.localDemo).length === 0 && <p className="rounded-xl bg-[#f1f2f3] p-4 text-xs text-[#687175]">No GitHub repositories are connected yet. Local demo repositories are hidden here.</p>}</div>
+                  })}{repositories.length === 0 && <p className="rounded-xl bg-[#f1f2f3] p-4 text-xs text-[#687175]">No GitHub repositories are connected yet.</p>}</div>
                 </section>
               </div>
               <div className="mt-5 flex justify-end"><button type="button" onClick={handleLogout} className="inline-flex items-center gap-2 rounded-xl border border-[#dfe3e5] bg-white px-4 py-2.5 text-xs font-semibold text-[#42494d] cursor-pointer"><LogOut size={14} /> Sign out</button></div>

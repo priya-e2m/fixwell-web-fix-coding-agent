@@ -7,11 +7,11 @@ Local Website Fix Coding Agent proof of concept. The React app uses same-origin 
 1. Install Docker Desktop and make sure its Linux engine is running.
 2. Copy `.env.example` to `.env`.
 3. Set the primary provider credentials/model in `LLM_API_KEY`, `LLM_BASE_URL`, and `LLM_MODEL`. Optionally set `LLM_FALLBACK=gemini`, `GEMINI_API_KEY`, and `GEMINI_MODEL` to enable Gemini fallback through Google's official SDK.
-4. For GitHub, create/configure the GitHub App below and fill in its values in `.env`. The app can start without GitHub configured; local demo repos and tickets are still available.
+4. For GitHub, create/configure the GitHub App below and fill in its values in `.env`. The app can start without GitHub configured; connect a GitHub installation to add repositories.
 5. Start the stack with `docker compose up --build`.
-6. Open `http://localhost:5173`, sign up, and use the seeded demo repositories and tickets.
+6. Open `http://localhost:5173`, sign up, and connect a GitHub installation to add a repository and create a ticket.
 
-PostgreSQL migrations and seed data are applied at API startup. The first account adopts the two local demo repos and ten sample tickets. Later accounts start with their own empty workspace. User and repository ownership are checked in FastAPI on every private endpoint.
+PostgreSQL migrations are applied at API startup. Accounts start with an empty workspace; repositories are added only from the user's GitHub App installation. User and repository ownership are checked in FastAPI on every private endpoint.
 
 Authentication uses a signed JWT in an `httpOnly` cookie plus a revocable database session tied to the user ID. Set a persistent `JWT_SECRET` for deployments (for PowerShell, generate one with `python -c "import secrets; print(secrets.token_urlsafe(48))"`). If `COOKIE_SECURE=true`, the API requires this secret before issuing a login cookie. The Agent rules page lets each account set its fix-attempt cap (1–3), authenticated requests per minute (40–300), and session duration for future logins (1–30 days). Sign-up and login requests have a separate `AUTH_RATE_LIMIT_PER_MINUTE` cap per client address. The current in-memory rate counter is per API process, so use one API instance or move counters to shared storage before scaling horizontally.
 
@@ -34,7 +34,7 @@ Leave **Request user authorization (OAuth) during installation** unchecked. The 
 
 `GITHUB_APP_PRIVATE_KEY` must be the complete downloaded `.pem` file contents, not its path, client secret, or App ID. In a Windows `.env`, use one quoted line with literal `\n` between the original PEM lines, for example: `GITHUB_APP_PRIVATE_KEY="-----BEGIN RSA PRIVATE KEY-----\n<all key body lines>\n-----END RSA PRIVATE KEY-----"`.
 
-The local frontend proxies the callback and webhook URLs to FastAPI. **Refresh repos** re-reads the complete installation repository list, including each repository's actual default branch. Signed webhook events immediately disable repos removed from an installation and mark an uninstalled app disconnected; ticket history remains available. Runs mint a short-lived installation token scoped to the selected repository. FastAPI uses it to clone the repo and open a PR; only source files are copied into the fresh network-disabled runner. The token is used in memory and is not logged, stored, sent to the browser, or sent to the runner container. Demo repositories stay available and are labelled **Local demo**.
+The local frontend proxies the callback and webhook URLs to FastAPI. **Refresh repos** re-reads the complete installation repository list, including each repository's actual default branch. Signed webhook events immediately disable repos removed from an installation and mark an uninstalled app disconnected; ticket history remains available. Runs mint a short-lived installation token scoped to the selected repository. FastAPI uses it to clone the repo and open a PR; only source files are copied into the fresh network-disabled runner. The token is used in memory and is not logged, stored, sent to the browser, or sent to the runner container.
 
 ## Agent and sandbox rules
 

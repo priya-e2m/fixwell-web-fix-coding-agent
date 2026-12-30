@@ -1,5 +1,0 @@
-{
-  "name": "fixwell-demo-marketing-site",
-  "private": true,
-  "scripts": { "build": "node build.js", "test": "node --test" }
-}

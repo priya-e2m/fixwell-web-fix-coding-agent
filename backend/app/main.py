@@ -61,24 +61,6 @@ def client_key(request: Request) -> str:
         return forwarded.rsplit(",", 1)[-1].strip()
     return request.client.host if request.client else "unknown"
 
-SEED = [
-    ("Update footer copyright year", "Change the footer copyright year from 2024 to 2026.", "northstar / marketing-site"),
-    ("Change checkout button label", "Change the checkout button label to ‘Buy now’. Keep the automated tests unchanged.", "northstar / storefront"),
-    ("Change contact phone number", "Can you update the contact number on the website?", "northstar / marketing-site"),
-    ("Adjust mobile hero padding", "Add a little horizontal breathing room to the mobile hero.", "northstar / storefront"),
-    ("Correct the contact heading typo", "Change the contact page heading to ‘Get in touch’. ", "northstar / marketing-site"),
-    ("Update privacy policy date", "Change the effective date in the privacy copy to January 2026.", "northstar / marketing-site"),
-    ("Make the postal code check accept UK codes", "Accept a valid UK postal code in checkout while keeping the tests unchanged.", "northstar / storefront"),
-    ("Change the footer studio name", "Update the footer studio label from Northstar Studio to Northstar Digital.", "northstar / marketing-site"),
-    ("Clarify the support phone update", "Update the phone number. The new value is not specified; ask me before editing.", "northstar / marketing-site"),
-    ("Rename the checkout action", "Change the checkout action text to ‘Place order’. ", "northstar / storefront"),
-]
-DEMO_REPOSITORIES = [
-    {"name": "northstar / marketing-site", "github_url": None, "default_branch": "main", "build_command": "npm run build", "test_command": "npm test", "local_path": "marketing-site"},
-    {"name": "northstar / storefront", "github_url": None, "default_branch": "main", "build_command": "npm run build", "test_command": "npm test", "local_path": "storefront"},
-]
-
-
 def hash_text(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
@@ -187,16 +169,22 @@ def migrate_and_seed():
             connection.execute(text("CREATE INDEX IF NOT EXISTS ix_tickets_user_id ON tickets (user_id)"))
             connection.execute(text("CREATE INDEX IF NOT EXISTS ix_repositories_user_id ON repositories (user_id)"))
     with SessionLocal() as db:
-        for data in DEMO_REPOSITORIES:
-            if not db.scalar(select(Repository).where(Repository.name == data["name"])):
-                db.add(Repository(**data))
-        db.flush()
-        # Seed demo tickets only on first boot, before any account exists.
-        # This lets users clear their board without tickets returning on restart.
-        if db.scalar(select(func.count(Ticket.id))) == 0 and db.scalar(select(func.count(User.id))) == 0:
-            repos = {r.name: r.id for r in db.scalars(select(Repository)).all()}
-            for n, (title, description, repo) in enumerate(SEED, 1):
-                db.add(Ticket(code=f"FW-{n:03d}", title=title, description=description, repository_id=repos[repo]))
+        # Remove records created by the retired local demo repositories. Other
+        # GitHub repositories and their ticket history are left untouched.
+        demo_repo_ids = list(db.scalars(select(Repository.id).where(
+            Repository.local_path.in_(("marketing-site", "storefront"))
+        )))
+        if demo_repo_ids:
+            demo_ticket_ids = list(db.scalars(select(Ticket.id).where(Ticket.repository_id.in_(demo_repo_ids))))
+            if demo_ticket_ids:
+                demo_run_ids = list(db.scalars(select(Run.id).where(Run.ticket_id.in_(demo_ticket_ids))))
+                if demo_run_ids:
+                    db.query(Step).filter(Step.run_id.in_(demo_run_ids)).delete(synchronize_session=False)
+                    db.query(Run).filter(Run.id.in_(demo_run_ids)).delete(synchronize_session=False)
+                db.query(QueueJob).filter(QueueJob.ticket_id.in_(demo_ticket_ids)).delete(synchronize_session=False)
+                db.query(PullRequest).filter(PullRequest.ticket_id.in_(demo_ticket_ids)).delete(synchronize_session=False)
+                db.query(Ticket).filter(Ticket.id.in_(demo_ticket_ids)).delete(synchronize_session=False)
+            db.query(Repository).filter(Repository.id.in_(demo_repo_ids)).delete(synchronize_session=False)
         db.commit()
 
 
@@ -320,10 +308,6 @@ def signup(payload: SignupCreate, request: Request, response: Response, db: Sess
     email = payload.email.strip().lower()
     if db.scalar(select(User).where(func.lower(User.email) == email)): raise HTTPException(status_code=409, detail="An account with this email already exists.")
     user = User(name=payload.name.strip(), email=email, password_hash=hash_password(payload.password)); db.add(user); db.flush()
-    # Adopt the local demo seed exactly once so the first account can try the complete POC.
-    if db.scalar(select(func.count(User.id))) == 1:
-        db.execute(text("UPDATE repositories SET user_id=:uid WHERE user_id IS NULL"), {"uid": user.id})
-        db.execute(text("UPDATE tickets SET user_id=:uid WHERE user_id IS NULL"), {"uid": user.id})
     db.commit(); set_session(response, db, user); db.commit()
     return user_json(user)
 
@@ -435,7 +419,7 @@ def dashboard(user: User = Depends(require_user), db: Session = Depends(get_db))
 
 def repository_json(repo: Repository):
     return {"id": repo.id, "name": repo.name, "githubUrl": repo.github_url, "defaultBranch": repo.default_branch,
-            "buildCommand": repo.build_command, "testCommand": repo.test_command, "localDemo": bool(repo.local_path), "isAvailable": repo.is_available}
+            "buildCommand": repo.build_command, "testCommand": repo.test_command, "isAvailable": repo.is_available}
 
 
 @app.get("/api/repositories")
