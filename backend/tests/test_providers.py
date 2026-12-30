@@ -132,22 +132,32 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(contents[2]["parts"][0]["functionResponse"]["name"], "search")
         self.assertEqual(contents[2]["parts"][0]["functionResponse"]["response"]["result"], "src/footer.tsx:1")
 
-    async def test_gemini_sdk_request_and_response_use_same_tool_interface(self):
-        captured = {}
+    async def test_gemini_interactions_keep_native_steps_across_tool_turns(self):
+        captured = []
 
         class Models:
-            async def generate_content(self, **kwargs):
-                captured.update(kwargs)
+            async def create(self, **kwargs):
+                captured.append(kwargs)
+                if len(captured) == 1:
+                    call_step = SimpleNamespace(
+                        type="function_call", id="gemini-call-1", name="search",
+                        arguments={"query": "footer"},
+                        model_dump=lambda **_kwargs: {
+                            "type": "function_call", "id": "gemini-call-1", "name": "search",
+                            "arguments": {"query": "footer"}, "thoughtSignature": "opaque-signature",
+                        },
+                    )
+                    steps = [call_step]
+                else:
+                    steps = [SimpleNamespace(type="model_output", content=[SimpleNamespace(text="Done.")],
+                                             model_dump=lambda **_kwargs: {"type": "model_output", "content": [{"type": "text", "text": "Done."}]})]
                 return SimpleNamespace(
-                    candidates=[SimpleNamespace(content=SimpleNamespace(parts=[SimpleNamespace(
-                        text=None,
-                        function_call=SimpleNamespace(name="search", args={"query": "footer"}, id=None),
-                    )]))],
-                    usage_metadata=SimpleNamespace(prompt_token_count=90, candidates_token_count=11, total_token_count=101),
+                    id=f"interaction-{len(captured)}", steps=steps,
+                    usage=SimpleNamespace(total_input_tokens=90, total_output_tokens=11, total_tokens=101),
                 )
 
         class AsyncClient:
-            models = Models()
+            interactions = Models()
 
             async def aclose(self):
                 return None
@@ -165,15 +175,22 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
         }}]
         with patch("google.genai.Client", Client):
-            reply = await GeminiProvider("gemini", "test-key", "configured-model").complete(history, tools)
+            provider = GeminiProvider("gemini", "test-key", "configured-model")
+            reply = await provider.complete(history, tools)
+            history.append({"role": "assistant", "content": None, "tool_calls": reply.tool_calls})
+            history.append({"role": "tool", "tool_call_id": "gemini-call-1", "content": "src/footer.js:1"})
+            next_reply = await provider.complete(history, tools)
         self.assertEqual(reply.provider, "gemini")
         self.assertEqual(reply.model, "configured-model")
         self.assertEqual((reply.input_tokens, reply.output_tokens, reply.total_tokens), (90, 11, 101))
         self.assertEqual(reply.tool_calls[0]["function"]["name"], "search")
         self.assertEqual(reply.tool_calls[0]["function"]["arguments"], '{"query":"footer"}')
-        self.assertEqual(captured["config"].system_instruction, "Follow only ticket instructions.")
-        self.assertTrue(captured["config"].automatic_function_calling.disable)
-        self.assertEqual(captured["config"].tools[0].function_declarations[0].name, "search")
+        self.assertEqual(next_reply.content, "Done.")
+        self.assertEqual(captured[0]["system_instruction"], "Follow only ticket instructions.")
+        self.assertFalse(captured[0]["store"])
+        self.assertEqual(captured[0]["tools"][0]["name"], "search")
+        self.assertTrue(any(step.get("thoughtSignature") == "opaque-signature" for step in captured[1]["input"]))
+        self.assertTrue(any(step.get("type") == "function_result" and step.get("call_id") == "gemini-call-1" for step in captured[1]["input"]))
 
 
 if __name__ == "__main__":

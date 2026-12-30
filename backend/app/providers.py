@@ -220,6 +220,47 @@ def openai_history_to_gemini(messages: list[dict[str, Any]]) -> tuple[str, list[
 class GeminiProvider:
     def __init__(self, name: str, api_key: str, model: str):
         self.name, self.api_key, self.model = name, api_key, model
+        self.interaction_history: list[dict[str, Any]] | None = None
+        self.history_cursor = 0
+        self.call_names: dict[str, str] = {}
+        self.system_instruction: str | None = None
+
+    @staticmethod
+    def _interaction_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        declarations = []
+        for item in tools:
+            function = item.get("function", {})
+            declaration: dict[str, Any] = {
+                "type": "function",
+                "name": function["name"],
+                "description": function.get("description", ""),
+            }
+            parameters = function.get("parameters") or {}
+            if parameters.get("properties"):
+                declaration["parameters"] = parameters
+            declarations.append(declaration)
+        return declarations
+
+    @staticmethod
+    def _initial_interaction_input(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
+        system = "\n\n".join(str(m.get("content", "")) for m in messages if m.get("role") == "system" and m.get("content"))
+        transcript: list[str] = []
+        for message in messages:
+            role = message.get("role")
+            if role == "system":
+                continue
+            if role == "tool":
+                transcript.append(f"Tool result ({message.get('name') or 'tool'}):\n{message.get('content', '')}")
+            elif role == "assistant":
+                if message.get("content"):
+                    transcript.append(f"Previous assistant message:\n{message['content']}")
+                for call in message.get("tool_calls") or []:
+                    function = call.get("function", {})
+                    transcript.append(f"Previous tool call: {function.get('name', 'tool')} {function.get('arguments', '{}')}")
+            elif role == "user":
+                transcript.append(f"User request:\n{message.get('content', '')}")
+        text = "\n\n".join(transcript)
+        return system, [{"type": "user_input", "content": [{"type": "text", "text": text}]}]
 
     async def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> ModelReply:
         if not self.api_key:
@@ -229,22 +270,35 @@ class GeminiProvider:
             raise ProviderRequestError(self.name, self.model, "configuration",
                                        "GEMINI_MODEL is empty. Set the Gemini model in the API environment.")
         from google import genai
-        from google.genai import types
-
-        system_instruction, contents = openai_history_to_gemini(messages)
+        if self.interaction_history is None:
+            system_instruction, interaction_input = self._initial_interaction_input(messages)
+            self.system_instruction = system_instruction or None
+            self.interaction_history = interaction_input.copy()
+        else:
+            system_instruction = self.system_instruction
+            interaction_input = []
+            for message in messages[self.history_cursor:]:
+                if message.get("role") != "tool":
+                    continue
+                call_id = str(message.get("tool_call_id", ""))
+                interaction_input.append({
+                    "type": "function_result",
+                    "call_id": call_id,
+                    "name": self.call_names.get(call_id, message.get("name", "unknown_tool")),
+                    "result": [{"type": "text", "text": str(message.get("content", ""))}],
+                })
+            self.interaction_history.extend(interaction_input)
         client = genai.Client(api_key=self.api_key)
         try:
-            response = await client.aio.models.generate_content(
+            response = await client.aio.interactions.create(
                 model=self.model,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_instruction or None,
-                    tools=openai_tools_to_gemini(tools, types),
-                    automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                ),
+                input=self.interaction_history,
+                store=False,
+                system_instruction=system_instruction,
+                tools=self._interaction_tools(tools),
             )
         except Exception as error:
-            code = getattr(error, "code", None)
+            code = getattr(error, "code", None) or getattr(error, "status_code", None)
             try:
                 status = int(code) if code is not None else None
             except (TypeError, ValueError):
@@ -255,7 +309,7 @@ class GeminiProvider:
                 if detail:
                     mapped = ProviderRequestError(
                         mapped.provider, mapped.model, mapped.category,
-                        f"{mapped} Gemini said: {detail[:240]}",
+                        f"{mapped} Gemini said: {detail[:500]}",
                         retryable=mapped.retryable, status_code=mapped.status_code,
                     )
                 raise mapped from error
@@ -269,34 +323,35 @@ class GeminiProvider:
             if aclose:
                 await aclose()
 
-        candidate = (response.candidates or [None])[0]
-        content = candidate.content if candidate else None
         text_parts: list[str] = []
         calls: list[dict[str, Any]] = []
-        if content:
-            for part in content.parts or []:
-                if getattr(part, "text", None):
-                    text_parts.append(part.text)
-                function_call = getattr(part, "function_call", None)
-                if function_call:
-                    call = {"id": str(getattr(function_call, "id", None) or f"gemini-{uuid.uuid4().hex}"),
-                            "type": "function", "function": {
-                                "name": function_call.name,
-                                "arguments": json.dumps(dict(function_call.args or {}), separators=(",", ":")),
-                            }}
-                    thought_signature = (getattr(part, "thought_signature", None)
-                                         or getattr(part, "thoughtSignature", None)
-                                         or getattr(function_call, "thought_signature", None)
-                                         or getattr(function_call, "thoughtSignature", None))
-                    if thought_signature:
-                        call["thought_signature"] = thought_signature
-                    calls.append(call)
-        usage = response.usage_metadata
-        input_tokens = int(getattr(usage, "prompt_token_count", 0) or 0) if usage else 0
-        output_tokens = int(getattr(usage, "candidates_token_count", 0) or 0) if usage else 0
-        total_tokens = int(getattr(usage, "total_token_count", input_tokens + output_tokens) or 0) if usage else input_tokens + output_tokens
+        response_steps = list(getattr(response, "steps", None) or [])
+        for step in response_steps:
+            step_type = getattr(step, "type", None)
+            if step_type == "function_call":
+                call_id = str(getattr(step, "id", None) or f"gemini-{uuid.uuid4().hex}")
+                name = str(getattr(step, "name", "unknown_tool"))
+                arguments = getattr(step, "arguments", {}) or {}
+                calls.append({"id": call_id, "type": "function", "function": {
+                    "name": name,
+                    "arguments": json.dumps(arguments, separators=(",", ":")),
+                }})
+                self.call_names[call_id] = name
+            elif step_type == "model_output":
+                for part in getattr(step, "content", None) or []:
+                    text = getattr(part, "text", None)
+                    if text:
+                        text_parts.append(text)
+            model_dump = getattr(step, "model_dump", None)
+            if model_dump:
+                self.interaction_history.append(model_dump(mode="json", by_alias=True, exclude_none=True))
+        self.history_cursor = len(messages)
+        usage = getattr(response, "usage", None)
+        input_tokens = int(getattr(usage, "total_input_tokens", 0) or 0) if usage else 0
+        output_tokens = int(getattr(usage, "total_output_tokens", 0) or 0) if usage else 0
+        total_tokens = int(getattr(usage, "total_tokens", input_tokens + output_tokens) or 0) if usage else input_tokens + output_tokens
         return ModelReply("\n".join(text_parts) or None, calls, input_tokens, output_tokens,
-                          total_tokens, self.name, self.model, content)
+                          total_tokens, self.name, self.model)
 
 
 class ModelRouter:

@@ -186,8 +186,47 @@ function UsagePerformance({ usage, error }: { usage: UsageData | null; error: st
   )
 }
 
+function PageSkeleton({ page }: { page: Page }) {
+  const bar = (className: string) => <div className={`animate-pulse rounded-lg bg-[#e9ecec] ${className}`} />
+  const isPublic = page === 'landing' || page === 'auth'
+  return (
+    <div role="status" aria-live="polite" aria-label="Loading page" aria-busy="true" className="min-h-screen bg-[#f7f8f8] text-[#171a1c]">
+      <span className="sr-only">Loading {page === 'new' ? 'new ticket form' : page === 'detail' ? 'ticket details' : page}…</span>
+      {isPublic ? (
+        <div className="mx-auto max-w-6xl px-5 py-7 sm:px-8">
+          <div className="flex items-center justify-between">{bar('h-10 w-32')}{bar('h-9 w-28')}</div>
+          <div className="mx-auto mt-20 max-w-3xl space-y-5 text-center sm:mt-28">
+            {bar('mx-auto h-6 w-40 rounded-full')}{bar('mx-auto h-12 w-4/5 sm:h-16')}{bar('mx-auto h-5 w-3/5')}
+            <div className="mx-auto flex flex-wrap justify-center gap-3 pt-4">{bar('h-11 w-36 rounded-full')}{bar('h-11 w-32 rounded-full')}</div>
+          </div>
+          <div className="mt-20 grid gap-4 sm:grid-cols-3">{[0, 1, 2].map((item) => <div key={item} className="rounded-2xl border border-[#e5e8e9] bg-white p-5">{bar('h-7 w-7')}{bar('mt-5 h-5 w-2/3')}{bar('mt-3 h-4 w-full')}{bar('mt-2 h-4 w-4/5')}</div>)}</div>
+        </div>
+      ) : (
+        <div className="flex min-h-screen flex-col bg-[#f3f4f4]">
+          <header className="flex h-14 items-center border-b border-[#e5e8e9] bg-white px-4">{bar('h-8 w-32')}</header>
+          <div className="grid min-h-0 flex-1 md:grid-cols-[240px_minmax(0,1fr)] xl:grid-cols-[240px_minmax(0,1fr)_300px]">
+            <aside className="hidden border-r border-[#e5e8e9] bg-[#f7f8f8] p-4 md:block">{bar('h-10 w-full')}{bar('mt-5 h-10 w-full')}{[0, 1, 2, 3, 4].map((item) => <div key={item}>{bar('mt-3 h-9 w-full')}</div>)}</aside>
+            <main className="min-w-0 space-y-5 bg-white p-5 sm:p-8">
+              {bar('h-5 w-28')}{bar('h-9 w-2/3')}{bar('h-4 w-1/2')}
+              {page === 'new' || page === 'profile' || page === 'settings' ? <div className="mt-8 rounded-2xl border border-[#e5e8e9] bg-white p-5 sm:p-7">{bar('h-5 w-1/3')}{bar('mt-6 h-11 w-full')}{bar('mt-4 h-28 w-full')}{bar('mt-4 h-11 w-1/2')}{bar('mt-6 h-10 w-36')}</div> : <div className="grid gap-4 sm:grid-cols-2">{[0, 1, 2, 3].map((item) => <div key={item} className="rounded-2xl border border-[#e5e8e9] bg-white p-5">{bar('h-5 w-1/3')}{bar('mt-5 h-24 w-full')}{bar('mt-3 h-4 w-2/3')}</div>)}</div>}
+            </main>
+            <aside className="hidden border-l border-[#e5e8e9] bg-[#fbfcfc] p-4 xl:block">{bar('h-6 w-3/4')}{bar('mt-4 h-28 w-full')}{bar('mt-3 h-28 w-full')}</aside>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
 export function App() {
-  const [page, setPage] = useState<Page>('landing')
+  const [page, setPage] = useState<Page>(() => {
+    if (typeof window === 'undefined') return 'landing'
+    const saved = window.sessionStorage.getItem('fixwell.page') as Page | null
+    return saved && ['auth', 'landing', 'board', 'detail', 'new', 'settings', 'profile'].includes(saved) ? saved : 'landing'
+  })
+  const [sessionLoading, setSessionLoading] = useState(true)
+  const [workspaceLoading, setWorkspaceLoading] = useState(false)
+  const [rulesLoading, setRulesLoading] = useState(false)
   const [authMode, setAuthMode] = useState<'signin' | 'signup'>('signin')
   const [authNotice, setAuthNotice] = useState('')
   const [account, setAccount] = useState<Account | null>(null)
@@ -200,9 +239,10 @@ export function App() {
   const [apiError, setApiError] = useState('')
   const [runningTicket, setRunningTicket] = useState(false)
   const pendingRunStarts = useRef<Map<string, number>>(new Map())
-  const [selectedId, setSelectedId] = useState<string>('')
-  const [statusFilter, setStatusFilter] = useState<'All' | Status>('All')
-  const [workspaceSection, setWorkspaceSection] = useState<WorkspaceSection>('overview')
+  const loadedAccountId = useRef<number | null>(null)
+  const [selectedId, setSelectedId] = useState<string>(() => typeof window === 'undefined' ? '' : window.sessionStorage.getItem('fixwell.ticket') ?? '')
+  const [statusFilter, setStatusFilter] = useState<'All' | Status>(() => typeof window === 'undefined' ? 'All' : (window.sessionStorage.getItem('fixwell.filter') as 'All' | Status | null) ?? 'All')
+  const [workspaceSection, setWorkspaceSection] = useState<WorkspaceSection>(() => typeof window === 'undefined' ? 'overview' : (window.sessionStorage.getItem('fixwell.section') as WorkspaceSection | null) ?? 'overview')
   const [searchQuery, setSearchQuery] = useState('')
   const [reply, setReply] = useState('')
   const [navOpen, setNavOpen] = useState(false)
@@ -248,12 +288,16 @@ export function App() {
     let active = true
     apiCall<AuthSession>('/auth/session').then((session) => {
       if (!active) return
-      if (session.authenticated && session.user) { setAccount(session.user); setProfileName(session.user.name); setPage('board') }
+      const savedPage = window.sessionStorage.getItem('fixwell.page') as Page | null
+      const validPrivatePage = savedPage && ['board', 'detail', 'new', 'settings', 'profile'].includes(savedPage) ? savedPage : 'board'
+      if (session.authenticated && session.user) { setAccount(session.user); setProfileName(session.user.name); setPage(validPrivatePage) }
       else {
         setAccount(null)
+        setPage(savedPage === 'auth' ? 'auth' : 'landing')
         if (session.sessionExpired) setAuthNotice('Your previous session expired after the security update. Please sign in again.')
       }
-    }).catch((error) => { if (active) { setAccount(null); setAuthNotice(error instanceof Error ? error.message : 'Could not check your sign-in session.') } })
+    }).catch((error) => { if (active) { setAccount(null); setPage('landing'); setAuthNotice(error instanceof Error ? error.message : 'Could not check your sign-in session.') } })
+      .finally(() => { if (active) setSessionLoading(false) })
     const params = new URLSearchParams(window.location.search)
     const githubState = params.get('github')
     if (githubState === 'cancelled') setGithubSetupMessage({ message: 'GitHub setup was canceled. You can safely try again.', action: 'connect' })
@@ -267,6 +311,11 @@ export function App() {
     return () => { active = false }
   }, [])
 
+  useEffect(() => { window.sessionStorage.setItem('fixwell.page', page) }, [page])
+  useEffect(() => { if (selectedId) window.sessionStorage.setItem('fixwell.ticket', selectedId); else window.sessionStorage.removeItem('fixwell.ticket') }, [selectedId])
+  useEffect(() => { window.sessionStorage.setItem('fixwell.filter', statusFilter) }, [statusFilter])
+  useEffect(() => { window.sessionStorage.setItem('fixwell.section', workspaceSection) }, [workspaceSection])
+
   useEffect(() => {
     if (!account) { setGithubSetupGuide(null); return }
     let active = true
@@ -277,8 +326,10 @@ export function App() {
   }, [account?.id])
 
   useEffect(() => {
-    if (!account) return
+    if (!account) { setWorkspaceLoading(false); loadedAccountId.current = null; return }
     let active = true
+    const firstLoad = loadedAccountId.current !== account.id
+    if (firstLoad) setWorkspaceLoading(true)
     const refresh = async () => {
       try {
         const latest = await apiCall<Ticket[]>('/tickets')
@@ -301,12 +352,16 @@ export function App() {
           setServiceStatus(status)
           setApiConnected(true)
           setApiError('')
+          loadedAccountId.current = account.id
+          setWorkspaceLoading(false)
           if (latest.length && (!selectedId || !latest.some((ticket) => ticket.id === selectedId))) setSelectedId(latest[0].id)
+          else if (!latest.length) setSelectedId('')
           const ticketRepos = repoList.filter((repo) => repo.isAvailable !== false)
           setForm((current) => ticketRepos.some((repo) => String(repo.id) === current.repositoryId) ? current : { ...current, repositoryId: String(ticketRepos[0]?.id ?? '') })
         }
       } catch (error) {
         if (active) {
+          if (firstLoad) setWorkspaceLoading(false)
           const expiredSession = error instanceof ApiError && error.status === 401
           setApiConnected(error instanceof ApiError && error.status === 429)
           setApiError(error instanceof Error ? error.message : 'API unavailable')
@@ -342,8 +397,9 @@ export function App() {
 
   useEffect(() => {
     if (!account || page !== 'settings') return
+    setRulesLoading(true)
     setRulesMessage('')
-    apiCall<AgentRules>('/agent-rules').then(setAgentRules).catch((error) => setRulesMessage(error instanceof Error ? error.message : 'Could not load agent rules.'))
+    apiCall<AgentRules>('/agent-rules').then(setAgentRules).catch((error) => setRulesMessage(error instanceof Error ? error.message : 'Could not load agent rules.')).finally(() => setRulesLoading(false))
   }, [account?.id, page])
 
   const navigate = (next: Page) => {
@@ -613,6 +669,10 @@ export function App() {
       t.repo.toLowerCase().includes(q)
     return matchesStatus && matchesSearch
   })
+
+  if (sessionLoading || (account && workspaceLoading) || (account && page === 'settings' && rulesLoading)) {
+    return <PageSkeleton page={page} />
+  }
 
   if (page === 'auth') {
     return (
