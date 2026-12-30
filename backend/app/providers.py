@@ -160,7 +160,12 @@ def openai_history_to_gemini(messages: list[dict[str, Any]]) -> tuple[str, list[
                     args = json.loads(function.get("arguments") or "{}")
                 except (TypeError, json.JSONDecodeError):
                     args = {}
-                parts.append({"functionCall": {"name": name, "args": args}})
+                function_part = {"functionCall": {"name": name, "args": args}}
+                # Gemini 3 requires the opaque signature from the original
+                # functionCall part to be returned unchanged with its result.
+                if call.get("thought_signature"):
+                    function_part["thoughtSignature"] = call["thought_signature"]
+                parts.append(function_part)
             contents.append({"role": "model", "parts": parts or [{"text": ""}]})
         elif role == "user":
             contents.append({"role": "user", "parts": parts or [{"text": ""}]})
@@ -230,11 +235,15 @@ class GeminiProvider:
                     text_parts.append(part.text)
                 function_call = getattr(part, "function_call", None)
                 if function_call:
-                    calls.append({"id": str(getattr(function_call, "id", None) or f"gemini-{uuid.uuid4().hex}"),
-                                  "type": "function", "function": {
-                                      "name": function_call.name,
-                                      "arguments": json.dumps(dict(function_call.args or {}), separators=(",", ":")),
-                                  }})
+                    call = {"id": str(getattr(function_call, "id", None) or f"gemini-{uuid.uuid4().hex}"),
+                            "type": "function", "function": {
+                                "name": function_call.name,
+                                "arguments": json.dumps(dict(function_call.args or {}), separators=(",", ":")),
+                            }}
+                    thought_signature = getattr(part, "thought_signature", None)
+                    if thought_signature:
+                        call["thought_signature"] = thought_signature
+                    calls.append(call)
         usage = response.usage_metadata
         input_tokens = int(getattr(usage, "prompt_token_count", 0) or 0) if usage else 0
         output_tokens = int(getattr(usage, "candidates_token_count", 0) or 0) if usage else 0
