@@ -82,7 +82,7 @@ type Account = { id: number; name: string; email: string; githubConnected: boole
 type ServiceStatus = { model: string; modelConfigured: boolean; githubConfigured: boolean; sandboxProvider: string }
 type AgentRules = { maxFixAttempts: number; requestsPerMinute: number; authMode: string; sessionDays: number }
 type UsageTotals = { costUsd: number | null; tokens: number | null }
-type UsageData = { hasData: boolean; today: UsageTotals; last7Days: UsageTotals; successRatePercent: number | null; successfulRuns: number; finishedRuns: number; averageDurationSeconds: number | null; topFailureReasons: { reason: string; count: number }[]; modelUsed: string | null; fallbackTakeovers7d: number | null }
+type UsageData = { hasData: boolean; today: UsageTotals; last7Days: UsageTotals; successRatePercent: number | null; successfulRuns: number; finishedRuns: number; averageDurationSeconds: number | null; topFailureReasons: { reason: string; count: number }[]; modelUsed: string | null; fallbackTakeovers7d: number | null; pullRequests: { number: number; title: string; url: string; createdAt: string | null; ticketCode: string; ticketTitle: string; repository: string }[] }
 type AuthSession = { authenticated: boolean; sessionExpired: boolean; user?: Account }
 type GithubSetupGuide = { hasInstallation: boolean; installationAccount: string | null; repositories: Repository[]; repositoryCount: number; hasRepository: boolean; commandsReady: boolean; firstTicketCreated: boolean; firstTicketCount: number; skipped: boolean; organizationPending: boolean; githubAppAvailable: boolean; installUrl: string | null; manageUrl: string | null }
 type SetupNotice = { message: string; action: 'connect' | 'manage' | 'refresh' }
@@ -180,6 +180,10 @@ function UsagePerformance({ usage, error }: { usage: UsageData | null; error: st
             <div className="mt-2 flex items-start justify-between gap-3 text-[11px]"><span className="text-[#7b8488]">Most recently used</span><strong className="max-w-[60%] break-words text-right font-medium text-[#30383b]">{usage.modelUsed || 'Not available'}</strong></div>
             <div className="mt-2 flex items-center justify-between gap-3 text-[11px]"><span className="text-[#7b8488]">Fallback takeovers</span><strong className="font-medium text-[#30383b]">{count(usage.fallbackTakeovers7d)}</strong></div>
             <div className="mt-2 text-[10px] text-[#9aa0a2]">Success rate: {usage.successfulRuns} PRs from {usage.finishedRuns} finished runs</div>
+          </div>
+          <div className="rounded-2xl border border-[#e6e8e8] bg-white p-3.5">
+            <div className="flex items-center justify-between gap-2"><div className="text-[11px] font-medium text-[#737c80]">All pull requests</div><span className="rounded-md bg-[#f1f2f3] px-2 py-0.5 text-[10px] font-semibold text-[#424a4e]">{usage.pullRequests.length}</span></div>
+            {usage.pullRequests.length ? <div className="mt-2 max-h-72 space-y-2 overflow-y-auto [scrollbar-width:thin]">{usage.pullRequests.map((pr) => <a key={`${pr.repository}-${pr.number}`} href={pr.url} target="_blank" rel="noreferrer" className="block rounded-xl border border-[#eceeee] bg-white p-2.5 text-left no-underline transition-colors hover:border-[#cfd4d6]"><span className="flex items-start justify-between gap-2"><span className="min-w-0 truncate text-[11px] font-medium text-[#30383b]">{pr.title}</span><ArrowUpRight size={12} className="shrink-0 text-[#7b8488]" /></span><span className="mt-1 block truncate text-[10px] text-[#687175]">{pr.repository} · #{pr.number}</span><span className="mt-1 block truncate text-[10px] text-[#8b9295]">{pr.ticketCode} · {pr.ticketTitle}</span><span className="mt-1 block text-[9px] text-[#a0a6a8]">{pr.createdAt ? new Date(pr.createdAt).toLocaleDateString() : 'Not available'}</span></a>)}</div> : <p className="mt-1 text-[11px] text-[#7b8488]">No pull requests created yet.</p>}
           </div>
         </>
       )}

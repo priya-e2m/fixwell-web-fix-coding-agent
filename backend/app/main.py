@@ -430,6 +430,11 @@ def usage_performance(user: User = Depends(require_user), db: Session = Depends(
     week_start = now - timedelta(days=7)
     runs = db.scalars(select(Run).join(Ticket, Ticket.id == Run.ticket_id).where(Ticket.user_id == user.id)).all()
     steps = db.scalars(select(Step).join(Run, Run.id == Step.run_id).join(Ticket, Ticket.id == Run.ticket_id).where(Ticket.user_id == user.id)).all()
+    pull_requests = db.execute(select(PullRequest, Ticket, Repository)
+                               .join(Ticket, Ticket.id == PullRequest.ticket_id)
+                               .outerjoin(Repository, Repository.id == Ticket.repository_id)
+                               .where(Ticket.user_id == user.id)
+                               .order_by(PullRequest.created_at.desc(), PullRequest.id.desc())).all()
     today_steps = [step for step in steps if (utc_datetime(step.created_at) or now) >= today_start]
     week_steps = [step for step in steps if (utc_datetime(step.created_at) or now) >= week_start]
 
@@ -468,6 +473,11 @@ def usage_performance(user: User = Depends(require_user), db: Session = Depends(
         "topFailureReasons": failure_reasons,
         "modelUsed": model_used,
         "fallbackTakeovers7d": fallback_takeovers if steps else None,
+        "pullRequests": [{"number": pr.number, "title": pr.title, "url": pr.url,
+                          "createdAt": utc_datetime(pr.created_at).isoformat() if pr.created_at else None,
+                          "ticketCode": ticket.code, "ticketTitle": ticket.title,
+                          "repository": repository.name if repository else "Not available"}
+                         for pr, ticket, repository in pull_requests],
     }
 
 
