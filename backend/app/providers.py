@@ -22,6 +22,9 @@ class ModelReply:
     total_tokens: int = 0
     provider: str = ""
     model: str = ""
+    # Keep Gemini's original Content object in memory so a later tool turn can
+    # send its opaque thought signatures back without rebuilding the parts.
+    native_content: Any = None
 
 
 class ProviderRequestError(RuntimeError):
@@ -149,6 +152,13 @@ def openai_history_to_gemini(messages: list[dict[str, Any]]) -> tuple[str, list[
             continue
         parts = []
         content = message.get("content")
+        native_content = message.get("gemini_native_content")
+        if native_content is not None:
+            # Gemini 3 tool calls carry opaque thought signatures. Reusing the
+            # SDK Content object preserves those fields byte for byte.
+            contents.append(native_content)
+            index += 1
+            continue
         if content:
             parts.append({"text": str(content)})
         if role == "assistant":
@@ -240,7 +250,10 @@ class GeminiProvider:
                                 "name": function_call.name,
                                 "arguments": json.dumps(dict(function_call.args or {}), separators=(",", ":")),
                             }}
-                    thought_signature = getattr(part, "thought_signature", None)
+                    thought_signature = (getattr(part, "thought_signature", None)
+                                         or getattr(part, "thoughtSignature", None)
+                                         or getattr(function_call, "thought_signature", None)
+                                         or getattr(function_call, "thoughtSignature", None))
                     if thought_signature:
                         call["thought_signature"] = thought_signature
                     calls.append(call)
@@ -249,7 +262,7 @@ class GeminiProvider:
         output_tokens = int(getattr(usage, "candidates_token_count", 0) or 0) if usage else 0
         total_tokens = int(getattr(usage, "total_token_count", input_tokens + output_tokens) or 0) if usage else input_tokens + output_tokens
         return ModelReply("\n".join(text_parts) or None, calls, input_tokens, output_tokens,
-                          total_tokens, self.name, self.model)
+                          total_tokens, self.name, self.model, content)
 
 
 class ModelRouter:

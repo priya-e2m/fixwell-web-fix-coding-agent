@@ -298,6 +298,8 @@ async def run_agent(run_id: int):
                     add_step(run_id, "provider_switch", switch_reason)
                 cost = (reply.input_tokens * LLM_INPUT_PER_MILLION + reply.output_tokens * LLM_OUTPUT_PER_MILLION) / 1_000_000
                 message = {"role": "assistant", "content": reply.content, "tool_calls": reply.tool_calls}
+                if reply.native_content is not None:
+                    message["gemini_native_content"] = reply.native_content
                 calls = reply.tool_calls
                 update_step(decision_step, f"{reply.provider}/{reply.model} selected the next tool.", duration_ms=int((time.perf_counter()-started)*1000), tokens=reply.total_tokens, cost=cost)
                 messages.append(message)
