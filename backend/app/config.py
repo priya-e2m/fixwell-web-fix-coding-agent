@@ -25,6 +25,23 @@ else:
 LLM_FALLBACK = os.getenv("LLM_FALLBACK", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "")
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "")
+OPENROUTER_BASE_URL = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
+LLM_FALLBACK_PROVIDERS = tuple(name.strip().casefold() for name in LLM_FALLBACK.split(",") if name.strip())
+
+
+def fallback_providers_configured() -> bool:
+    if not LLM_FALLBACK_PROVIDERS:
+        return False
+    for name in LLM_FALLBACK_PROVIDERS:
+        if name == "gemini" and not (GEMINI_API_KEY and GEMINI_MODEL):
+            return False
+        if name == "openrouter" and not (OPENROUTER_API_KEY and OPENROUTER_MODEL):
+            return False
+        if name not in {"gemini", "openrouter"}:
+            return False
+    return True
 LLM_INPUT_PER_MILLION = float(os.getenv("LLM_INPUT_PER_MILLION", "0.1"))
 LLM_OUTPUT_PER_MILLION = float(os.getenv("LLM_OUTPUT_PER_MILLION", "0.4"))
 GITHUB_APP_SLUG = os.getenv("GITHUB_APP_SLUG", "")

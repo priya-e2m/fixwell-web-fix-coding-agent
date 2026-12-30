@@ -12,8 +12,9 @@ import httpx
 from sqlalchemy import select
 
 from .config import (GEMINI_API_KEY, GEMINI_MODEL, LLM_API_KEY, LLM_BASE_URL,
-                     LLM_FALLBACK, LLM_INPUT_PER_MILLION, LLM_MODEL,
+                     LLM_FALLBACK, LLM_FALLBACK_PROVIDERS, LLM_INPUT_PER_MILLION, LLM_MODEL,
                      LLM_OUTPUT_PER_MILLION, LLM_PROVIDER, MAX_FIX_ATTEMPTS,
+                     OPENROUTER_API_KEY, OPENROUTER_BASE_URL, OPENROUTER_MODEL,
                      SANDBOX_PROVIDER)
 from .db import SessionLocal
 from .models import GithubInstallation, PullRequest, Repository, Run, Step, Ticket, UserPreferences, now_utc
@@ -250,15 +251,24 @@ async def run_agent(run_id: int):
         preferences = db.get(UserPreferences, ticket.user_id) if ticket.user_id else None
         max_fix_attempts = preferences.max_fix_attempts if preferences else MAX_FIX_ATTEMPTS
     primary = OpenAICompatibleProvider(LLM_PROVIDER, LLM_BASE_URL, LLM_API_KEY, LLM_MODEL)
-    fallback = GeminiProvider("gemini", GEMINI_API_KEY, GEMINI_MODEL) if LLM_FALLBACK.casefold() == "gemini" else None
-    if LLM_FALLBACK and LLM_FALLBACK.casefold() != "gemini":
-        error = f"Unsupported LLM_FALLBACK value '{LLM_FALLBACK}'. Use gemini or leave it empty."
+    fallback_names = list(LLM_FALLBACK_PROVIDERS)
+    unsupported = [name for name in fallback_names if name not in {"gemini", "openrouter"}]
+    if unsupported:
+        error = f"Unsupported LLM_FALLBACK provider(s): {', '.join(unsupported)}. Use gemini and/or openrouter."
         add_step(run_id, "finish", error, "failed")
         with SessionLocal() as db:
             item = db.get(Ticket, ticket.id); current = db.get(Run, run_id)
             item.status = "Failed"; current.status = "Failed"; current.error = error; current.finished_at = now_utc(); db.commit()
         return
-    router = ModelRouter(primary, fallback)
+    fallbacks = []
+    for name in fallback_names:
+        if name == "gemini":
+            fallbacks.append(GeminiProvider("gemini", GEMINI_API_KEY, GEMINI_MODEL))
+        elif name == "openrouter":
+            fallbacks.append(OpenAICompatibleProvider(
+                "openrouter", OPENROUTER_BASE_URL, OPENROUTER_API_KEY, OPENROUTER_MODEL
+            ))
+    router = ModelRouter(primary, fallbacks)
 
     with tempfile.TemporaryDirectory(prefix="fixwell-") as temp:
         root = Path(temp) / "workspace"

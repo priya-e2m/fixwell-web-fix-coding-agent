@@ -45,6 +45,20 @@ class ModelProvider(Protocol):
     async def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> ModelReply: ...
 
 
+def openai_compatible_history(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop Gemini-only in-memory fields before sending OpenAI-compatible JSON."""
+    clean: list[dict[str, Any]] = []
+    for message in messages:
+        item = {key: value for key, value in message.items() if key != "gemini_native_content"}
+        if item.get("tool_calls"):
+            item["tool_calls"] = [
+                {key: value for key, value in call.items() if key != "thought_signature"}
+                for call in item["tool_calls"]
+            ]
+        clean.append(item)
+    return clean
+
+
 def _error_from_status(provider: str, model: str, status: int) -> ProviderRequestError:
     if status in {401, 403}:
         return ProviderRequestError(provider, model, "authentication",
@@ -81,7 +95,7 @@ class OpenAICompatibleProvider:
                 response = await asyncio.wait_for(client.post(
                     f"{self.base_url}/chat/completions",
                     headers={"Authorization": f"Bearer {self.api_key}"},
-                    json={"model": self.model, "messages": messages, "tools": tools, "tool_choice": "auto"},
+                    json={"model": self.model, "messages": openai_compatible_history(messages), "tools": tools, "tool_choice": "auto"},
                 ), timeout=60)
                 response.raise_for_status()
         except httpx.TimeoutException as error:
@@ -286,39 +300,52 @@ class GeminiProvider:
 
 
 class ModelRouter:
-    def __init__(self, primary: ModelProvider, fallback: ModelProvider | None = None,
+    def __init__(self, primary: ModelProvider, fallback: ModelProvider | list[ModelProvider] | None = None,
                  sleep=asyncio.sleep, retry_delays: tuple[float, ...] = (0.5, 1.0)):
         self.primary = primary
-        self.fallback = fallback
+        self.fallbacks = fallback if isinstance(fallback, list) else ([fallback] if fallback else [])
         self.sleep = sleep
         self.retry_delays = retry_delays
-        self.active: ModelProvider = primary
+        self.providers = [primary, *self.fallbacks]
+        self.active_index = 0
 
     async def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> tuple[ModelReply, str | None]:
-        if self.active is not self.primary:
-            return await self.active.complete(messages, tools), None
-        failures: list[ProviderRequestError] = []
-        for attempt in range(len(self.retry_delays) + 1):
-            try:
-                return await self.primary.complete(messages, tools), None
-            except ProviderRequestError as error:
-                failures.append(error)
-                if not error.retryable:
-                    raise
-                if attempt < len(self.retry_delays):
+        failures: list[tuple[ModelProvider, ProviderRequestError, int]] = []
+        first_index = self.active_index
+        for provider_index in range(first_index, len(self.providers)):
+            provider = self.providers[provider_index]
+            attempts = len(self.retry_delays) + 1 if provider_index == 0 else 1
+            provider_failures: list[ProviderRequestError] = []
+            for attempt in range(attempts):
+                try:
+                    reply = await provider.complete(messages, tools)
+                    reason = None
+                    if failures:
+                        reasons = "; ".join(
+                            f"{failed.name}/{failed.model} failed after {count} attempts ({error.category}{f' HTTP {error.status_code}' if error.status_code else ''}); {error}"
+                            for failed, error, count in failures
+                        )
+                        reason = f"Provider fallback: {reasons}. Continuing with {provider.name}/{provider.model} and the existing run history. No prior tool call was replayed."
+                    self.active_index = provider_index
+                    return reply, reason
+                except ProviderRequestError as error:
+                    provider_failures.append(error)
+                    if provider_index == 0 and error.category in {"authentication", "configuration"}:
+                        raise
+                    if provider_index != 0 or not error.retryable or attempt + 1 == attempts:
+                        break
                     await self.sleep(self.retry_delays[attempt])
-        primary_error = failures[-1]
-        if self.fallback is None:
-            raise primary_error
-        self.active = self.fallback
-        status_detail = f" HTTP {primary_error.status_code}" if primary_error.status_code else ""
-        reason = f"{self.primary.name}/{self.primary.model} failed after {len(failures)} attempts ({primary_error.category}{status_detail}); continuing with {self.fallback.name}/{self.fallback.model} and the existing run history. No prior tool call was replayed."
-        try:
-            return await self.fallback.complete(messages, tools), reason
-        except ProviderRequestError as fallback_error:
-            raise ProviderRequestError(
-                fallback_error.provider, fallback_error.model, fallback_error.category,
-                f"Primary {self.primary.name}/{self.primary.model} failed after {len(failures)} attempts ({primary_error.category}{status_detail}); fallback {fallback_error.provider}/{fallback_error.model} also failed ({fallback_error.category}). {fallback_error}",
-                status_code=fallback_error.status_code,
-            ) from fallback_error
+            final_error = provider_failures[-1]
+            failures.append((provider, final_error, len(provider_failures)))
+
+        if not failures:
+            raise ProviderRequestError(self.primary.name, self.primary.model, "configuration", "No model providers are configured.")
+        last = failures[-1][1]
+        first_provider, first_error, first_count = failures[0]
+        first_status = f" HTTP {first_error.status_code}" if first_error.status_code else ""
+        detail = f"Primary {first_provider.name}/{first_provider.model} failed after {first_count} attempts ({first_error.category}{first_status}); {first_error}"
+        for provider, error, count in failures[1:]:
+            status = f" HTTP {error.status_code}" if error.status_code else ""
+            detail += f"; fallback {provider.name}/{provider.model} also failed ({error.category}{status}) after {count} attempt(s): {error}"
+        raise ProviderRequestError(last.provider, last.model, last.category, detail, status_code=last.status_code)
 

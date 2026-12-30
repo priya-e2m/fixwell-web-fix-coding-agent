@@ -21,6 +21,7 @@ from .agent import process_queue_job
 from .config import (COOKIE_SAMESITE, COOKIE_SECURE, FRONTEND_URL, GITHUB_CALLBACK_URL, GITHUB_SETUP_URL, GITHUB_APP_CLIENT_ID,
                      GITHUB_APP_CLIENT_SECRET, GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY, GITHUB_APP_SLUG, GITHUB_WEBHOOK_SECRET,
                      GEMINI_API_KEY, GEMINI_MODEL, LLM_API_KEY, LLM_FALLBACK, LLM_MODEL, LLM_PROVIDER,
+                     fallback_providers_configured,
                      SESSION_DAYS, SANDBOX_PROVIDER, RUN_WORKER, JWT_SECRET, JWT_ISSUER,
                      AUTH_RATE_LIMIT_PER_MINUTE)
 from .db import Base, SessionLocal, engine
@@ -301,7 +302,7 @@ def enqueue(db: Session, ticket: Ticket):
 @app.get("/health")
 def health(): return {"ok": True, "provider": LLM_PROVIDER, "model": LLM_MODEL,
                       "model_configured": bool(LLM_API_KEY and LLM_MODEL),
-                      "fallback_configured": bool(LLM_FALLBACK.casefold() == "gemini" and GEMINI_API_KEY and GEMINI_MODEL),
+                      "fallback_configured": fallback_providers_configured(),
                       "github_configured": bool(GITHUB_APP_ID and GITHUB_APP_SLUG and GITHUB_APP_CLIENT_ID and GITHUB_APP_CLIENT_SECRET and github_private_key_configured() and GITHUB_SETUP_URL and GITHUB_CALLBACK_URL)}
 
 
@@ -309,7 +310,7 @@ def health(): return {"ok": True, "provider": LLM_PROVIDER, "model": LLM_MODEL,
 def api_status(user: User = Depends(require_user)):
     return {"provider": LLM_PROVIDER, "model": LLM_MODEL,
             "modelConfigured": bool(LLM_API_KEY and LLM_MODEL),
-            "fallbackConfigured": bool(LLM_FALLBACK.casefold() == "gemini" and GEMINI_API_KEY and GEMINI_MODEL),
+            "fallbackConfigured": fallback_providers_configured(),
             "githubConfigured": bool(GITHUB_APP_ID and GITHUB_APP_SLUG and GITHUB_APP_CLIENT_ID and GITHUB_APP_CLIENT_SECRET and github_private_key_configured() and GITHUB_SETUP_URL and GITHUB_CALLBACK_URL),
             "sandboxProvider": SANDBOX_PROVIDER, "authMode": "jwt+database-session",
             "jwtConfigured": bool(JWT_SECRET)}
