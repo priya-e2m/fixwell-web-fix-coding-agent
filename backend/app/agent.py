@@ -12,11 +12,14 @@ from pathlib import Path
 import httpx
 from sqlalchemy import select
 
-from .config import (LLM_API_KEY, LLM_BASE_URL, LLM_INPUT_PER_MILLION, LLM_MODEL,
-                     LLM_OUTPUT_PER_MILLION, MAX_FIX_ATTEMPTS, SANDBOX_PROVIDER)
+from .config import (GEMINI_API_KEY, GEMINI_MODEL, LLM_API_KEY, LLM_BASE_URL,
+                     LLM_FALLBACK, LLM_INPUT_PER_MILLION, LLM_MODEL,
+                     LLM_OUTPUT_PER_MILLION, LLM_PROVIDER, MAX_FIX_ATTEMPTS,
+                     SANDBOX_PROVIDER)
 from .db import SessionLocal
 from .models import GithubInstallation, PullRequest, Repository, Run, Step, Ticket, UserPreferences, now_utc
 from .policy import normalize_repo_path, safe_repo_path
+from .providers import GeminiProvider, ModelRouter, OpenAICompatibleProvider, ProviderRequestError
 from .runner import DockerRunner, RailwaySandboxRunner, VercelSandboxRunner
 
 TOOLS = [
@@ -241,12 +244,16 @@ async def run_agent(run_id: int):
     with SessionLocal() as db:
         preferences = db.get(UserPreferences, ticket.user_id) if ticket.user_id else None
         max_fix_attempts = preferences.max_fix_attempts if preferences else MAX_FIX_ATTEMPTS
-    if not LLM_API_KEY:
-        add_step(run_id, "finish", "LLM_API_KEY is missing. Add it to .env to run the AI agent.", "failed")
+    primary = OpenAICompatibleProvider(LLM_PROVIDER, LLM_BASE_URL, LLM_API_KEY, LLM_MODEL)
+    fallback = GeminiProvider("gemini", GEMINI_API_KEY, GEMINI_MODEL) if LLM_FALLBACK.casefold() == "gemini" else None
+    if LLM_FALLBACK and LLM_FALLBACK.casefold() != "gemini":
+        error = f"Unsupported LLM_FALLBACK value '{LLM_FALLBACK}'. Use gemini or leave it empty."
+        add_step(run_id, "finish", error, "failed")
         with SessionLocal() as db:
             item = db.get(Ticket, ticket.id); current = db.get(Run, run_id)
-            item.status = "Failed"; current.status = "Failed"; current.error = "LLM_API_KEY is missing."; current.finished_at = now_utc(); db.commit()
+            item.status = "Failed"; current.status = "Failed"; current.error = error; current.finished_at = now_utc(); db.commit()
         return
+    router = ModelRouter(primary, fallback)
 
     with tempfile.TemporaryDirectory(prefix="fixwell-") as temp:
         root = Path(temp) / "workspace"
@@ -278,32 +285,18 @@ async def run_agent(run_id: int):
                 started = time.perf_counter()
                 decision_step = add_step(run_id, "agent_decision", "Waiting for the model provider…", "running")
                 try:
-                    async with httpx.AsyncClient(timeout=httpx.Timeout(50.0, connect=10.0)) as client:
-                        response = await asyncio.wait_for(client.post(f"{LLM_BASE_URL.rstrip('/')}/chat/completions", headers={"Authorization": f"Bearer {LLM_API_KEY}"}, json={"model": LLM_MODEL, "messages": messages, "tools": TOOLS, "tool_choice": "auto"}), timeout=60)
-                    response.raise_for_status()
-                except Exception as exc:
-                    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
-                        retry_after = provider_retry_after(exc.response.headers)
-                        if retry_after is not None:
-                            detail = f"OpenRouter rate limit reached. Try this ticket again in {retry_wait_label(retry_after)}."
-                        elif exc.response.headers.get("x-should-retry", "").lower() == "false":
-                            detail = "OpenRouter rejected this request because it exceeds a configured capacity limit. Retrying unchanged will not help; shorten the ticket context or adjust the model limit."
-                        else:
-                            detail = "OpenRouter rate limit reached, but it did not provide a retry time. Wait a few minutes, check your free-model quota or model availability, then retry this ticket."
-                    else:
-                        detail = f"Model request failed: {str(exc) or type(exc).__name__}"
+                    reply, switch_reason = await router.complete(messages, TOOLS)
+                except ProviderRequestError as exc:
+                    detail = str(exc)
                     update_step(decision_step, detail, "failed", int((time.perf_counter()-started)*1000))
-                    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
-                        raise RuntimeError(detail) from exc
-                    raise
-                payload = response.json()
-                usage = payload.get("usage", {})
-                used = int(usage.get("total_tokens", 0))
-                cost = (int(usage.get("prompt_tokens", 0))*LLM_INPUT_PER_MILLION + int(usage.get("completion_tokens", 0))*LLM_OUTPUT_PER_MILLION)/1_000_000
-                update_step(decision_step, f"Model {LLM_MODEL} selected the next tool.", duration_ms=int((time.perf_counter()-started)*1000), tokens=used, cost=cost)
-                message = payload["choices"][0]["message"]
-                calls = message.get("tool_calls") or []
-                messages.append({"role": "assistant", "content": message.get("content"), "tool_calls": calls} if calls else {"role": "assistant", "content": message.get("content", "")})
+                    raise RuntimeError(detail) from exc
+                if switch_reason:
+                    add_step(run_id, "provider_switch", switch_reason)
+                cost = (reply.input_tokens * LLM_INPUT_PER_MILLION + reply.output_tokens * LLM_OUTPUT_PER_MILLION) / 1_000_000
+                message = {"role": "assistant", "content": reply.content, "tool_calls": reply.tool_calls}
+                calls = reply.tool_calls
+                update_step(decision_step, f"{reply.provider}/{reply.model} selected the next tool.", duration_ms=int((time.perf_counter()-started)*1000), tokens=reply.total_tokens, cost=cost)
+                messages.append(message)
                 if not calls:
                     raise RuntimeError("Agent returned a message without finishing or asking a question.")
                 for call in calls:

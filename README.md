@@ -6,7 +6,7 @@ Local Website Fix Coding Agent proof of concept. The React app uses same-origin 
 
 1. Install Docker Desktop and make sure its Linux engine is running.
 2. Copy `.env.example` to `.env`.
-3. Set `LLM_API_KEY` to a Gemini API key. Runs use Gemini's OpenAI-compatible endpoint configured by `LLM_BASE_URL` and `LLM_MODEL`.
+3. Set the primary provider credentials/model in `LLM_API_KEY`, `LLM_BASE_URL`, and `LLM_MODEL`. Optionally set `LLM_FALLBACK=gemini`, `GEMINI_API_KEY`, and `GEMINI_MODEL` to enable Gemini fallback through Google's official SDK.
 4. For GitHub, create/configure the GitHub App below and fill in its values in `.env`. The app can start without GitHub configured; local demo repos and tickets are still available.
 5. Start the stack with `docker compose up --build`.
 6. Open `http://localhost:5173`, sign up, and use the seeded demo repositories and tickets.
@@ -40,7 +40,7 @@ The local frontend proxies the callback and webhook URLs to FastAPI. **Refresh r
 
 Only `search`, `read_file`, `edit_file`, `run_build`, `run_tests`, `ask_question`, and `finish` are exposed. The backend checks read-before-edit and blocks tests, package files, lockfiles, and `.github/`. Build and test commands use a package-manager allowlist. Each local run uses a new network-disabled Docker container with no application secrets. The runner is behind a Python interface; `SANDBOX_PROVIDER=railway` or `SANDBOX_PROVIDER=vercel` selects a remote sandbox adapter.
 
-`LLM_API_KEY`, `LLM_BASE_URL`, and `LLM_MODEL` configure the Gemini-compatible OpenAI chat-completions endpoint. Token usage and estimated cost are recorded on each run step. Without the key, the run is recorded as failed with an actionable log entry. `GITHUB_APP_*` values are only read by the API process.
+`LLM_PROVIDER`, `LLM_API_KEY`, `LLM_BASE_URL`, and `LLM_MODEL` configure the primary OpenAI-compatible provider. `LLM_FALLBACK=gemini` enables the official `google-genai` provider, configured with `GEMINI_API_KEY` and `GEMINI_MODEL`; leave `LLM_FALLBACK` empty to turn fallback off. The primary is retried twice with backoff only for timeouts, 429, and 5xx responses. After those retries, Gemini continues from the same conversation history. Authentication and invalid-request failures are reported without retry. The same configured per-million token rates are used for either provider. Each model step logs the provider and model, token usage, and estimated cost; provider switches include the reason. API keys are never included in run logs. `GITHUB_APP_*` values are only read by the API process.
 
 ## Deploy to Railway
 
@@ -55,7 +55,7 @@ After generating service domains, set these variables:
 
 | Service | Variables |
 | --- | --- |
-| API | `DATABASE_URL=${{Postgres.DATABASE_URL}}`, `RUN_WORKER=false`, `FRONTEND_URL=https://<frontend-domain>`, `COOKIE_SECURE=true`, `COOKIE_SAMESITE=lax`, `SESSION_DAYS=14`, `JWT_SECRET=<generated persistent secret>`, `JWT_ISSUER=fixwell`, `AUTH_RATE_LIMIT_PER_MINUTE=12`, `SANDBOX_PROVIDER=railway`, `LLM_API_KEY`, `LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai`, `LLM_MODEL=gemini-2.5-flash`, `LLM_INPUT_PER_MILLION`, `LLM_OUTPUT_PER_MILLION`, `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_SETUP_URL=https://<frontend-domain>/api/github/setup-callback`, `GITHUB_CALLBACK_URL=https://<frontend-domain>/api/github/callback`, `GITHUB_WEBHOOK_SECRET` |
+| API | `DATABASE_URL=${{Postgres.DATABASE_URL}}`, `RUN_WORKER=false`, `FRONTEND_URL=https://<frontend-domain>`, `COOKIE_SECURE=true`, `COOKIE_SAMESITE=lax`, `SESSION_DAYS=14`, `JWT_SECRET=<generated persistent secret>`, `JWT_ISSUER=fixwell`, `AUTH_RATE_LIMIT_PER_MINUTE=12`, `SANDBOX_PROVIDER=railway`, `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`, `LLM_FALLBACK=gemini`, `GEMINI_API_KEY`, `GEMINI_MODEL`, `LLM_INPUT_PER_MILLION`, `LLM_OUTPUT_PER_MILLION`, `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_SETUP_URL=https://<frontend-domain>/api/github/setup-callback`, `GITHUB_CALLBACK_URL=https://<frontend-domain>/api/github/callback`, `GITHUB_WEBHOOK_SECRET` |
 | Worker | Same `DATABASE_URL`, `LLM_*`, `GITHUB_APP_*`, and `SANDBOX_PROVIDER=railway` values as API; set a project `RAILWAY_TOKEN` scoped to this Railway environment. |
 | Frontend | `API_ORIGIN=https://${{API.RAILWAY_PUBLIC_DOMAIN}}` |
 
