@@ -16,6 +16,7 @@ from .config import (GEMINI_API_KEY, GEMINI_MODEL, LLM_API_KEY, LLM_BASE_URL,
                      LLM_OUTPUT_PER_MILLION, LLM_PROVIDER, MAX_FIX_ATTEMPTS,
                      OPENROUTER_API_KEY, OPENROUTER_BASE_URL, OPENROUTER_MODEL,
                      SANDBOX_PROVIDER)
+from .checkpoints import load_workspace_checkpoint, save_workspace_checkpoint
 from .db import SessionLocal
 from .models import GithubInstallation, PullRequest, Repository, Run, Step, Ticket, UserPreferences, now_utc
 from .policy import normalize_repo_path, safe_repo_path
@@ -291,11 +292,13 @@ async def run_agent(run_id: int):
             await prepare_repo(repository, root)
             update_step(phase_step, f"Cloned {repository.name} ({repository.default_branch}).", duration_ms=int((time.perf_counter()-phase_started)*1000))
             try:
-                snapshot = json.loads(run.workspace_snapshot or "{}")
+                snapshot = json.loads(await load_workspace_checkpoint(run_id))
             except (TypeError, json.JSONDecodeError):
                 snapshot = {}
             if not isinstance(snapshot, dict):
                 snapshot = {}
+            if snapshot and not run.workspace_snapshot_updated_at:
+                await save_workspace_checkpoint(run_id, json.dumps(snapshot))
             restored: set[str] = set()
             for saved_path, saved_content in snapshot.items():
                 path = safe_repo_path(str(saved_path))
@@ -399,8 +402,9 @@ async def run_agent(run_id: int):
                             with SessionLocal() as db:
                                 current = db.get(Run, run_id); current.attempt = attempts
                                 current.files_changed = json.dumps(sorted(changed))
-                                current.workspace_snapshot = json.dumps({saved: root.joinpath(*saved.split("/")).read_text(encoding="utf-8") for saved in changed})
                                 db.commit()
+                            snapshot = json.dumps({saved: root.joinpath(*saved.split("/")).read_text(encoding="utf-8") for saved in changed})
+                            await save_workspace_checkpoint(run_id, snapshot)
                             build_ok = False; tests_ok = False
                             result = f"Updated {path}. Fix attempt {attempts}/{max_fix_attempts}."
                     elif name == "create_file":
@@ -428,8 +432,9 @@ async def run_agent(run_id: int):
                                 with SessionLocal() as db:
                                     current = db.get(Run, run_id); current.attempt = attempts
                                     current.files_changed = json.dumps(sorted(changed))
-                                    current.workspace_snapshot = json.dumps({saved: root.joinpath(*saved.split("/")).read_text(encoding="utf-8") for saved in changed})
                                     db.commit()
+                                snapshot = json.dumps({saved: root.joinpath(*saved.split("/")).read_text(encoding="utf-8") for saved in changed})
+                                await save_workspace_checkpoint(run_id, snapshot)
                                 build_ok = False; tests_ok = False
                                 result = f"Created {path}. File change {attempts}/{max_fix_attempts}."
                     elif name == "run_build":

@@ -152,6 +152,9 @@ def migrate_and_seed():
                 connection.execute(text("ALTER TABLE runs ADD COLUMN repository_id INTEGER REFERENCES repositories(id)"))
             if table == "runs" and table in tables and "workspace_snapshot" not in cols:
                 connection.execute(text("ALTER TABLE runs ADD COLUMN workspace_snapshot TEXT NOT NULL DEFAULT '{}'"))
+            if table == "runs" and table in tables and "workspace_snapshot_updated_at" not in cols:
+                timestamp_type = "TIMESTAMP WITH TIME ZONE" if engine.dialect.name == "postgresql" else "DATETIME"
+                connection.execute(text(f"ALTER TABLE runs ADD COLUMN workspace_snapshot_updated_at {timestamp_type}"))
             if table in tables and "user_id" not in cols:
                 if table == "runs":
                     continue

@@ -41,6 +41,7 @@ class Run(Base):
     tests_result: Mapped[str] = mapped_column(String(120), default="Not run")
     files_changed: Mapped[str] = mapped_column(Text, default="[]")
     workspace_snapshot: Mapped[str] = mapped_column(Text, default="{}")
+    workspace_snapshot_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     error: Mapped[str] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     finished_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
