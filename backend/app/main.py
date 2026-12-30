@@ -427,7 +427,6 @@ def utc_datetime(value: datetime | None) -> datetime | None:
 def usage_performance(user: User = Depends(require_user), db: Session = Depends(get_db)):
     now = now_utc()
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    week_start = now - timedelta(days=7)
     runs = db.scalars(select(Run).join(Ticket, Ticket.id == Run.ticket_id).where(Ticket.user_id == user.id)).all()
     steps = db.scalars(select(Step).join(Run, Run.id == Step.run_id).join(Ticket, Ticket.id == Run.ticket_id).where(Ticket.user_id == user.id)).all()
     pull_requests = db.execute(select(PullRequest, Ticket, Repository)
@@ -436,7 +435,6 @@ def usage_performance(user: User = Depends(require_user), db: Session = Depends(
                                .where(Ticket.user_id == user.id)
                                .order_by(PullRequest.created_at.desc(), PullRequest.id.desc())).all()
     today_steps = [step for step in steps if (utc_datetime(step.created_at) or now) >= today_start]
-    week_steps = [step for step in steps if (utc_datetime(step.created_at) or now) >= week_start]
 
     def totals(items):
         if not items:
@@ -461,18 +459,17 @@ def usage_performance(user: User = Depends(require_user), db: Session = Depends(
     model_step = next((step for step in sorted(steps, key=lambda item: item.id, reverse=True)
                        if step.tool == "agent_decision" and " selected the next tool" in step.action), None)
     model_used = model_step.action.split(" selected the next tool", 1)[0] if model_step else None
-    fallback_takeovers = sum(step.tool == "provider_switch" and (utc_datetime(step.created_at) or now) >= week_start for step in steps)
+    fallback_takeovers = sum(step.tool == "provider_switch" for step in steps)
     return {
         "hasData": bool(runs or steps),
         "today": totals(today_steps),
-        "last7Days": totals(week_steps),
         "successRatePercent": round(successful / len(finished) * 100, 1) if finished else None,
         "successfulRuns": successful,
         "finishedRuns": len(finished),
         "averageDurationSeconds": round(sum(durations) / len(durations), 1) if durations else None,
         "topFailureReasons": failure_reasons,
         "modelUsed": model_used,
-        "fallbackTakeovers7d": fallback_takeovers if steps else None,
+        "fallbackTakeovers": fallback_takeovers if steps else None,
         "pullRequests": [{"number": pr.number, "title": pr.title, "url": pr.url,
                           "createdAt": utc_datetime(pr.created_at).isoformat() if pr.created_at else None,
                           "ticketCode": ticket.code, "ticketTitle": ticket.title,

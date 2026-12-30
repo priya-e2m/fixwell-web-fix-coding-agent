@@ -82,7 +82,7 @@ type Account = { id: number; name: string; email: string; githubConnected: boole
 type ServiceStatus = { model: string; modelConfigured: boolean; githubConfigured: boolean; sandboxProvider: string }
 type AgentRules = { maxFixAttempts: number; requestsPerMinute: number; authMode: string; sessionDays: number }
 type UsageTotals = { costUsd: number | null; tokens: number | null }
-type UsageData = { hasData: boolean; today: UsageTotals; last7Days: UsageTotals; successRatePercent: number | null; successfulRuns: number; finishedRuns: number; averageDurationSeconds: number | null; topFailureReasons: { reason: string; count: number }[]; modelUsed: string | null; fallbackTakeovers7d: number | null; pullRequests: { number: number; title: string; url: string; createdAt: string | null; ticketCode: string; ticketTitle: string; repository: string }[] }
+type UsageData = { hasData: boolean; today: UsageTotals; successRatePercent: number | null; successfulRuns: number; finishedRuns: number; averageDurationSeconds: number | null; topFailureReasons: { reason: string; count: number }[]; modelUsed: string | null; fallbackTakeovers: number | null; pullRequests: { number: number; title: string; url: string; createdAt: string | null; ticketCode: string; ticketTitle: string; repository: string }[] }
 type AuthSession = { authenticated: boolean; sessionExpired: boolean; user?: Account }
 type GithubSetupGuide = { hasInstallation: boolean; installationAccount: string | null; repositories: Repository[]; repositoryCount: number; hasRepository: boolean; commandsReady: boolean; firstTicketCreated: boolean; firstTicketCount: number; skipped: boolean; organizationPending: boolean; githubAppAvailable: boolean; installUrl: string | null; manageUrl: string | null }
 type SetupNotice = { message: string; action: 'connect' | 'manage' | 'refresh' }
@@ -163,10 +163,6 @@ function UsagePerformance({ usage, error }: { usage: UsageData | null; error: st
             <div className="mb-2 text-[10px] font-semibold uppercase tracking-[.1em] text-[#8b9295]">Today</div>
             <div className="grid grid-cols-2 gap-2">{metric('Total cost', money(usage.today.costUsd), <Coins size={13} />)}{metric('Tokens', count(usage.today.tokens), <Activity size={13} />)}</div>
           </div>
-          <div className="rounded-2xl border border-[#e6e8e8] bg-[#f7f8f8] p-3.5">
-            <div className="mb-2 text-[10px] font-semibold uppercase tracking-[.1em] text-[#8b9295]">Last 7 days</div>
-            <div className="grid grid-cols-2 gap-2">{metric('Total cost', money(usage.last7Days.costUsd), <Coins size={13} />)}{metric('Tokens', count(usage.last7Days.tokens), <Activity size={13} />)}</div>
-          </div>
           <div className="grid grid-cols-2 gap-2">
             {metric('Success rate', usage.successRatePercent === null ? 'Not available' : `${usage.successRatePercent}%`, <Activity size={13} />)}
             {metric('Average run time', duration(usage.averageDurationSeconds), <Clock3 size={13} />)}
@@ -176,9 +172,9 @@ function UsagePerformance({ usage, error }: { usage: UsageData | null; error: st
             {usage.topFailureReasons.length ? <div className="mt-2 space-y-2">{usage.topFailureReasons.map((item) => <div key={item.reason} className="flex items-center justify-between gap-2 text-[11px]"><span className="truncate text-[#424a4e]">{item.reason}</span><span className="rounded-md bg-[#f1f2f3] px-2 py-0.5 font-semibold text-[#424a4e]">{item.count}</span></div>)}</div> : <p className="mt-1 text-[11px] text-[#7b8488]">No failures recorded</p>}
           </div>
           <div className="rounded-2xl border border-[#e6e8e8] bg-white p-3.5">
-            <div className="text-[11px] font-medium text-[#737c80]">Model &amp; fallback · last 7 days</div>
+            <div className="text-[11px] font-medium text-[#737c80]">Model &amp; fallback</div>
             <div className="mt-2 flex items-start justify-between gap-3 text-[11px]"><span className="text-[#7b8488]">Most recently used</span><strong className="max-w-[60%] break-words text-right font-medium text-[#30383b]">{usage.modelUsed || 'Not available'}</strong></div>
-            <div className="mt-2 flex items-center justify-between gap-3 text-[11px]"><span className="text-[#7b8488]">Fallback takeovers</span><strong className="font-medium text-[#30383b]">{count(usage.fallbackTakeovers7d)}</strong></div>
+            <div className="mt-2 flex items-center justify-between gap-3 text-[11px]"><span className="text-[#7b8488]">Total fallback takeovers</span><strong className="font-medium text-[#30383b]">{count(usage.fallbackTakeovers)}</strong></div>
             <div className="mt-2 text-[10px] text-[#9aa0a2]">Success rate: {usage.successfulRuns} PRs from {usage.finishedRuns} finished runs</div>
           </div>
           <div className="rounded-2xl border border-[#e6e8e8] bg-white p-3.5">
