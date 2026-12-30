@@ -350,19 +350,37 @@ export function App() {
       const guide = await reloadGithubSetup()
       setGithubSetupMessage(guide.hasRepository ? null : { message: 'No repositories are currently allowed. Select at least one in GitHub, then refresh.', action: 'manage' })
     } catch (error) {
-      setProfileMessage(error instanceof Error ? error.message : 'Could not refresh GitHub repositories.')
-      setGithubSetupMessage({ message: error instanceof Error ? error.message : 'Could not refresh GitHub repositories.', action: 'refresh' })
+      const message = error instanceof Error ? error.message : 'Could not refresh GitHub repositories.'
+      if (error instanceof ApiError && error.status === 409) {
+        if (account) setAccount({ ...account, githubConnected: false, githubAccount: null })
+        setRepositories([])
+        setProfileMessage('This Fixwell account is not connected to a GitHub installation. Connect GitHub, then refresh repositories.')
+        setGithubSetupMessage({ message: 'This Fixwell account is not connected to a GitHub installation. Connect GitHub to choose repositories.', action: 'connect' })
+      } else {
+        setProfileMessage(message)
+        setGithubSetupMessage({ message, action: 'refresh' })
+      }
     } finally {
       setRefreshingRepos(false)
     }
   }
 
   const manageGithubAccess = async () => {
+    if (!account?.githubConnected) {
+      await connectGithub()
+      return
+    }
     try {
       const result = await apiCall<{ url: string }>('/github/manage')
       window.location.assign(result.url)
     } catch (error) {
-      setProfileMessage(error instanceof Error ? error.message : 'Could not open GitHub access settings.')
+      const message = error instanceof Error ? error.message : 'Could not open GitHub access settings.'
+      if (error instanceof ApiError && error.status === 409) {
+        setAccount({ ...account, githubConnected: false, githubAccount: null })
+        setRepositories([])
+        setProfileMessage('No GitHub installation is connected to this Fixwell account. Connect GitHub to continue.')
+        setGithubSetupMessage({ message: 'Connect GitHub to install the app and select repositories.', action: 'connect' })
+      } else setProfileMessage(message)
     }
   }
 
@@ -391,7 +409,13 @@ export function App() {
       const guide = await reloadGithubSetup()
       if (guide.hasRepository) setGithubSetupMessage(null)
     } catch (error) {
-      setRepoAddMessage(error instanceof Error ? error.message : 'Could not add this GitHub repository.')
+      const message = error instanceof Error ? error.message : 'Could not add this GitHub repository.'
+      if (error instanceof ApiError && error.status === 409) {
+        if (account) setAccount({ ...account, githubConnected: false, githubAccount: null })
+        setRepositories([])
+        setRepoAddMessage('Connect GitHub first, then retry adding this repository.')
+        setGithubSetupMessage({ message: 'Connect GitHub to install the app and select repositories.', action: 'connect' })
+      } else setRepoAddMessage(message)
     } finally {
       setAddingRepository(false)
     }
