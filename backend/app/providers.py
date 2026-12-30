@@ -114,8 +114,12 @@ def openai_tools_to_gemini(tools: list[dict[str, Any]], types_module) -> list[An
             "name": function["name"],
             "description": function.get("description", ""),
         }
-        if function.get("parameters"):
-            declaration["parameters_json_schema"] = function["parameters"]
+        parameters = function.get("parameters") or {}
+        # Gemini represents a no-argument tool by omitting its parameters.
+        # Sending an empty object schema (as OpenAI-compatible APIs accept)
+        # can make generateContent reject the entire function declaration.
+        if parameters.get("properties"):
+            declaration["parameters_json_schema"] = parameters
         declarations.append(types_module.FunctionDeclaration(**declaration))
     return [types_module.Tool(function_declarations=declarations)]
 
@@ -197,7 +201,14 @@ class GeminiProvider:
             except (TypeError, ValueError):
                 status = None
             if status is not None:
+                detail = str(getattr(error, "message", "") or "").strip()
                 mapped = _error_from_status(self.name, self.model, status)
+                if detail:
+                    mapped = ProviderRequestError(
+                        mapped.provider, mapped.model, mapped.category,
+                        f"{mapped} Gemini said: {detail[:240]}",
+                        retryable=mapped.retryable, status_code=mapped.status_code,
+                    )
                 raise mapped from error
             if isinstance(error, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException)):
                 raise ProviderRequestError(self.name, self.model, "timeout",
