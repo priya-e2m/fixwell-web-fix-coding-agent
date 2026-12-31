@@ -9,10 +9,11 @@ import secrets
 import time
 from threading import Lock
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from sqlalchemy import func, inspect, or_, select, text
 from sqlalchemy.orm import Session
 import jwt
@@ -35,8 +36,51 @@ from .schemas import (LoginCreate, PasswordChange, ProfileUpdate, ReplyCreate,
 app = FastAPI(title="Fixwell API", version="0.2.0")
 worker_task = None
 COOKIE_NAME = "fixwell_session"
+CSRF_EXEMPT_PATHS = {"/api/github/webhook"}
 _rate_lock = Lock()
 _rate_buckets: dict[str, tuple[float, int]] = {}
+
+
+def request_origin(value: str | None) -> tuple[str, str, int | None] | None:
+    if not value:
+        return None
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+            return None
+        port = parsed.port
+        if port is None:
+            port = 443 if parsed.scheme == "https" else 80
+        return parsed.scheme.lower(), parsed.hostname.lower(), port
+    except ValueError:
+        return None
+
+
+@app.middleware("http")
+async def protect_state_changing_requests(request: Request, call_next):
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"} and request.url.path not in CSRF_EXEMPT_PATHS:
+        supplied_origin = request.headers.get("origin")
+        if not supplied_origin:
+            referer = request.headers.get("referer")
+            if referer:
+                try:
+                    referer_parts = urlsplit(referer)
+                    if referer_parts.scheme and referer_parts.netloc:
+                        supplied_origin = f"{referer_parts.scheme}://{referer_parts.netloc}"
+                except ValueError:
+                    supplied_origin = None
+        actual = request_origin(supplied_origin)
+        if FRONTEND_URL.strip():
+            allowed = {request_origin(FRONTEND_URL)}
+        else:
+            host = request.headers.get("host", "")
+            forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip()
+            scheme = forwarded_proto or request.url.scheme
+            allowed = {request_origin(f"{scheme}://{host}")}
+        allowed.discard(None)
+        if actual is None or actual not in allowed:
+            return JSONResponse(status_code=403, content={"detail": "Request origin could not be verified. Reload the page and try again."})
+    return await call_next(request)
 
 
 def consume_rate_limit(key: str, limit: int):
@@ -358,6 +402,14 @@ def logout(request: Request, response: Response, db: Session = Depends(get_db)):
             pass
     response.delete_cookie(COOKIE_NAME, path="/", httponly=True, secure=COOKIE_SECURE, samesite=COOKIE_SAMESITE)
     return {"ok": True}
+
+
+@app.post("/api/auth/logout-all")
+def logout_all_devices(response: Response, user: User = Depends(require_user), db: Session = Depends(get_db)):
+    revoked = db.query(UserSession).filter(UserSession.user_id == user.id).delete(synchronize_session=False)
+    db.commit()
+    response.delete_cookie(COOKIE_NAME, path="/", httponly=True, secure=COOKIE_SECURE, samesite=COOKIE_SAMESITE)
+    return {"ok": True, "revokedSessions": revoked}
 
 
 @app.get("/api/auth/me")

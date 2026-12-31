@@ -53,8 +53,13 @@ FRONTEND_URL = os.getenv("FRONTEND_URL", "")
 GITHUB_CALLBACK_URL = os.getenv("GITHUB_CALLBACK_URL", "")
 GITHUB_SETUP_URL = os.getenv("GITHUB_SETUP_URL", "")
 GITHUB_WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET", "")
-COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true"
-COOKIE_SAMESITE = os.getenv("COOKIE_SAMESITE", "lax")
+_app_environment = os.getenv("APP_ENV", os.getenv("ENVIRONMENT", "")).strip().lower()
+_production = (_app_environment in {"prod", "production"}
+               or os.getenv("RENDER", "").strip().lower() == "true"
+               or bool(os.getenv("RAILWAY_ENVIRONMENT", "").strip())
+               or FRONTEND_URL.lower().startswith("https://"))
+COOKIE_SECURE = _production or os.getenv("COOKIE_SECURE", "false").lower() == "true"
+COOKIE_SAMESITE = "lax"
 SESSION_DAYS = int(os.getenv("SESSION_DAYS", "14"))
 JWT_SECRET = os.getenv("JWT_SECRET", "")
 if not JWT_SECRET and not COOKIE_SECURE:

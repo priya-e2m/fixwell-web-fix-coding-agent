@@ -13,9 +13,16 @@ _db.close()
 os.environ["DATABASE_URL"] = f"sqlite:///{_db.name}"
 
 from fastapi.testclient import TestClient
-from app.main import app, installation_token, migrate_and_seed
+from app.main import (FRONTEND_URL, _rate_buckets, _rate_lock,
+                      app, installation_token, migrate_and_seed)
 from app.db import engine, SessionLocal
-from app.models import GithubInstallation, OAuthState, Repository
+from app.models import GithubInstallation, OAuthState, Repository, UserSession
+
+
+def make_client():
+    parsed = urlparse(FRONTEND_URL) if FRONTEND_URL else None
+    origin = f"{parsed.scheme}://{parsed.netloc}" if parsed and parsed.scheme and parsed.netloc else "http://testserver"
+    return TestClient(app, headers={"Origin": origin})
 
 
 class AuthApiTests(unittest.TestCase):
@@ -23,12 +30,22 @@ class AuthApiTests(unittest.TestCase):
     def setUpClass(cls):
         migrate_and_seed()
 
+    def setUp(self):
+        with _rate_lock:
+            _rate_buckets.clear()
+
     def test_auth_cookie_and_user_isolation(self):
-        one = TestClient(app)
-        two = TestClient(app)
+        one = make_client()
+        two = make_client()
         first = one.post("/api/auth/signup", json={"name": "Priya", "email": "one@example.test", "password": "a-long-password-1"})
         self.assertEqual(first.status_code, 201, first.text)
         self.assertIn("httponly", first.headers.get("set-cookie", "").lower())
+        self.assertIn("samesite=lax", first.headers.get("set-cookie", "").lower())
+        cookie = one.cookies.get("fixwell_session")
+        with SessionLocal() as db:
+            saved_session = db.query(UserSession).filter_by(user_id=first.json()["id"]).one()
+            self.assertEqual(len(saved_session.token_hash), 64)
+            self.assertNotEqual(saved_session.token_hash, cookie)
         self.assertEqual(one.get("/api/repositories").json(), [])
         with SessionLocal() as db:
             db.add(GithubInstallation(user_id=first.json()["id"], installation_id=431, account_login="priya", account_type="User"))
@@ -72,7 +89,7 @@ class AuthApiTests(unittest.TestCase):
         one.close(); two.close()
 
     def test_fresh_account_github_setup_progress(self):
-        client = TestClient(app)
+        client = make_client()
         signed_up = client.post("/api/auth/signup", json={
             "name": "New User", "email": "github-guide@example.test", "password": "a-long-password-4",
         })
@@ -132,7 +149,7 @@ class AuthApiTests(unittest.TestCase):
         client.close()
 
     def test_installation_id_requires_matching_user_authorization(self):
-        client = TestClient(app)
+        client = make_client()
         account = client.post("/api/auth/signup", json={
             "name": "Install Check", "email": "install-check@example.test", "password": "a-long-password-5",
         })
@@ -182,7 +199,7 @@ class AuthApiTests(unittest.TestCase):
         client.close()
 
     def test_callback_passes_only_user_authorized_repositories_to_sync(self):
-        client = TestClient(app)
+        client = make_client()
         account = client.post("/api/auth/signup", json={
             "name": "Repo Scope", "email": "repo-scope@example.test", "password": "a-long-password-7",
         })
@@ -236,7 +253,7 @@ class AuthApiTests(unittest.TestCase):
         client.close()
 
     def test_signed_github_webhooks_disable_removed_access(self):
-        client = TestClient(app)
+        client = make_client()
         account = client.post("/api/auth/signup", json={
             "name": "Webhook User", "email": "webhook-user@example.test", "password": "a-long-password-6",
         })
@@ -262,6 +279,90 @@ class AuthApiTests(unittest.TestCase):
             repo = db.get(Repository, repo_id)
             self.assertFalse(repo.is_available)
         client.close()
+
+    def test_csrf_rejects_cross_origin_state_changes(self):
+        client = make_client()
+        rejected = client.post(
+            "/api/auth/signup",
+            headers={"Origin": "https://attacker.example"},
+            json={"name": "Blocked", "email": "csrf-blocked@example.test", "password": "a-long-password-8"},
+        )
+        self.assertEqual(rejected.status_code, 403, rejected.text)
+        self.assertEqual(client.post("/api/auth/signup", json={
+            "name": "Allowed", "email": "csrf-allowed@example.test", "password": "a-long-password-9",
+        }).status_code, 201)
+        client.close()
+
+    def test_production_cookie_flags(self):
+        client = make_client()
+        with patch("app.main.COOKIE_SECURE", True):
+            response = client.post("/api/auth/signup", json={
+                "name": "Cookie User", "email": "cookie-user@example.test", "password": "a-long-password-16",
+            })
+        self.assertEqual(response.status_code, 201, response.text)
+        cookie = response.headers.get("set-cookie", "").lower()
+        self.assertIn("httponly", cookie)
+        self.assertIn("samesite=lax", cookie)
+        self.assertIn("secure", cookie)
+        client.close()
+
+    def test_login_and_signup_are_rate_limited(self):
+        client = make_client()
+        with patch("app.main.AUTH_RATE_LIMIT_PER_MINUTE", 2):
+            self.assertEqual(client.post("/api/auth/signup", json={
+                "name": "Rate one", "email": "rate-one@example.test", "password": "a-long-password-10",
+            }).status_code, 201)
+            self.assertEqual(client.post("/api/auth/signup", json={
+                "name": "Rate two", "email": "rate-two@example.test", "password": "a-long-password-11",
+            }).status_code, 201)
+            blocked_signup = client.post("/api/auth/signup", json={
+                "name": "Rate three", "email": "rate-three@example.test", "password": "a-long-password-12",
+            })
+            self.assertEqual(blocked_signup.status_code, 429)
+        with _rate_lock:
+            _rate_buckets.clear()
+        with patch("app.main.AUTH_RATE_LIMIT_PER_MINUTE", 2):
+            self.assertEqual(client.post("/api/auth/login", json={"email": "missing@example.test", "password": "wrong"}).status_code, 401)
+            self.assertEqual(client.post("/api/auth/login", json={"email": "missing@example.test", "password": "wrong"}).status_code, 401)
+            blocked_login = client.post("/api/auth/login", json={"email": "missing@example.test", "password": "wrong"})
+            self.assertEqual(blocked_login.status_code, 429)
+        client.close()
+
+    def test_logout_all_devices_revokes_every_session(self):
+        first = make_client()
+        second = make_client()
+        account = first.post("/api/auth/signup", json={
+            "name": "Session User", "email": "session-user@example.test", "password": "a-long-password-13",
+        })
+        self.assertEqual(account.status_code, 201, account.text)
+        logged_in = second.post("/api/auth/login", json={
+            "email": "session-user@example.test", "password": "a-long-password-13",
+        })
+        self.assertEqual(logged_in.status_code, 200, logged_in.text)
+        result = first.post("/api/auth/logout-all")
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json()["revokedSessions"], 2)
+        self.assertEqual(first.get("/api/auth/me").status_code, 401)
+        self.assertEqual(second.get("/api/auth/me").status_code, 401)
+        first.close(); second.close()
+
+    def test_password_change_revokes_other_sessions(self):
+        first = make_client()
+        second = make_client()
+        account = first.post("/api/auth/signup", json={
+            "name": "Password User", "email": "password-user@example.test", "password": "a-long-password-14",
+        })
+        self.assertEqual(account.status_code, 201, account.text)
+        self.assertEqual(second.post("/api/auth/login", json={
+            "email": "password-user@example.test", "password": "a-long-password-14",
+        }).status_code, 200)
+        changed = first.post("/api/profile/password", json={
+            "current_password": "a-long-password-14", "new_password": "a-different-password-15",
+        })
+        self.assertEqual(changed.status_code, 200, changed.text)
+        self.assertEqual(first.get("/api/auth/me").status_code, 401)
+        self.assertEqual(second.get("/api/auth/me").status_code, 401)
+        first.close(); second.close()
 
     def test_run_installation_token_is_scoped_to_one_repository(self):
         import httpx
