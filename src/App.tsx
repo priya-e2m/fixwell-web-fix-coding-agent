@@ -45,6 +45,8 @@ type StepLog = {
   status: 'done' | 'failed' | 'running'
 }
 
+type ConversationMessage = { role: 'agent' | 'user'; content: string; createdAt?: string | null }
+
 type Ticket = {
   id: string
   title: string
@@ -65,6 +67,7 @@ type Ticket = {
   prUrl?: string
   runId?: number | null
   error?: string | null
+  messages?: ConversationMessage[]
   steps: StepLog[]
 }
 
@@ -114,7 +117,7 @@ async function apiCall<T>(path: string, init?: RequestInit): Promise<T> {
   return payload as T
 }
 
-const EMPTY_TICKET: Ticket = { id: '', title: '', repo: '', status: 'Queued', time: '', group: 'Today', description: '', branch: '', files: [], tests: 'Not run', buildStatus: 'Not run', tokens: '0', cost: '$0.0000', steps: [] }
+const EMPTY_TICKET: Ticket = { id: '', title: '', repo: '', status: 'Queued', time: '', group: 'Today', description: '', branch: '', files: [], tests: 'Not run', buildStatus: 'Not run', tokens: '0', cost: '$0.0000', messages: [], steps: [] }
 const STATUS_BADGE: Record<Status, string> = {
   Queued: 'bg-stone-100 text-stone-700',
   Running: 'bg-[#eef0f1] text-[#42494d]',
@@ -320,6 +323,7 @@ export function App() {
   const [savingRules, setSavingRules] = useState(false)
 
   const selected = tickets.find((t) => t.id === selectedId) ?? tickets[0] ?? EMPTY_TICKET
+  const conversationMessages = selected.messages ?? []
   const ticketRepositories = repositories.filter((repository) => repository.isAvailable !== false)
 
   useEffect(() => {
@@ -677,7 +681,8 @@ export function App() {
     if (!reply.trim()) return
     try {
       if (selected.status === 'Needs input') {
-        await apiCall(`/tickets/${encodeURIComponent(selected.id)}/reply`, { method: 'POST', body: JSON.stringify({ answer: reply.trim() }) })
+        const result = await apiCall<{ queued: boolean; ticket: Ticket }>(`/tickets/${encodeURIComponent(selected.id)}/reply`, { method: 'POST', body: JSON.stringify({ answer: reply.trim() }) })
+        setTickets((previous) => previous.map((ticket) => ticket.id === result.ticket.id ? result.ticket : ticket))
         setReply('')
       } else {
         setApiError('Replies are available when the agent is waiting for clarification.')
@@ -1291,6 +1296,19 @@ export function App() {
                   )}
                 </div>
 
+                {conversationMessages.length > 0 && <section aria-label="Clarification history" className="rounded-2xl border border-[#dfe3e5] bg-white p-4 sm:p-5 shadow-[0_3px_12px_rgba(23,26,28,.04)]">
+                  <div className="mb-4 flex items-center justify-between gap-3"><h2 className="m-0 text-xs font-semibold text-[#252b2e]">Clarification history</h2><span className="text-[10px] text-[#8b9295]">{conversationMessages.length} message{conversationMessages.length === 1 ? '' : 's'}</span></div>
+                  <div className="space-y-3">
+                    {conversationMessages.map((message, index) => <div key={`${message.role}-${index}`} className={`flex ${message.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+                      <div className={`max-w-[92%] rounded-2xl px-3.5 py-3 ${message.role === 'user' ? 'bg-[#171a1c] text-white' : 'bg-[#f1f2f3] text-[#252b2e]'}`}>
+                        <div className={`mb-1 text-[9px] font-semibold uppercase tracking-[.1em] ${message.role === 'user' ? 'text-[#cbd0d2]' : 'text-[#737c80]'}`}>{message.role === 'user' ? 'You' : 'Agent asked'}</div>
+                        <p className="m-0 whitespace-pre-wrap break-words text-xs leading-relaxed">{message.content}</p>
+                        {message.createdAt && <div className={`mt-1.5 text-[9px] ${message.role === 'user' ? 'text-[#aeb5b7]' : 'text-[#8b9295]'}`}>{new Date(message.createdAt).toLocaleString()}</div>}
+                      </div>
+                    </div>)}
+                  </div>
+                </section>}
+
                 {selected.status === 'Failed' && (() => {
                   const failure = explainFailure(selected)
                   const technical = safeTechnicalDetails([selected.error, [...selected.steps].reverse().find((step) => step.status === 'failed')?.detail].filter(Boolean).join('\n\n') || 'No error details were recorded.')
@@ -1317,8 +1335,8 @@ export function App() {
                 {selected.status === 'Needs input' && selected.asker && (
                   <section className="overflow-hidden rounded-2xl border border-[#d7dcde] bg-[#ffffff] shadow-[0_5px_18px_rgba(48,40,36,.04)]">
                     <div className="flex flex-col items-start gap-3 bg-[#171a1c] px-4 sm:flex-row sm:items-center sm:justify-between sm:px-5 py-3.5 border-b border-[#dfe3e5]"><div className="flex min-w-0 items-center gap-3"><span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-[#ffffff] border border-[#dfe3e5] text-[#171a1c]"><MessageCircle size={16} /></span><div className="min-w-0"><div className="text-xs font-semibold text-white">A quick clarification</div><div className="text-[10px] text-[#cbd0d2] mt-0.5">The agent paused before making an assumption</div></div></div><span className="rounded-full bg-[#ffffff] px-2.5 py-1 text-[10px] font-semibold text-[#42494d] border border-[#dfe3e5]">Waiting for you</span></div>
-                    <div className="p-4 sm:p-5"><div className="text-[10px] font-semibold uppercase tracking-[.1em] text-[#8b9295] mb-1.5">Agent question</div><p className="text-sm leading-relaxed font-medium text-[#252b2e]">{selected.asker}</p><div className="mt-4 rounded-xl bg-[#f1f2f3] px-3.5 py-3 text-[11px] leading-relaxed text-[#687175]"><strong className="text-[#42494d]">Why it paused:</strong> Two locations contain a phone number. The agent needs the exact replacement and where it should appear.</div>
-                      <form onSubmit={handleReplySubmit} className="mt-4"><label className="block text-[11px] font-semibold text-[#42494d] mb-2">Your clarification</label><div className="flex flex-col sm:flex-row gap-2"><input value={reply} onChange={(e) => setReply(e.target.value)} placeholder="Enter the new number and which pages to update…" className="h-11 w-full sm:min-w-0 sm:flex-1 rounded-xl border border-[#dfe3e5] bg-[#f7f8f8] px-3.5 text-xs text-[#252b2e] placeholder:text-[#988a83] focus:outline-none focus:border-[#171a1c] focus:bg-white" /><button type="submit" disabled={!reply.trim()} className="inline-flex h-11 items-center justify-center gap-2 rounded-xl bg-[#171a1c] px-4 text-xs font-semibold text-white border-0 cursor-pointer hover:bg-[#303438] disabled:bg-[#171a1c] disabled:opacity-100 disabled:cursor-not-allowed"><Send size={13} /> Send answer</button></div><p className="mt-2 text-[10px] text-[#8b9295]">The ticket returns to the queue after you reply.</p></form>
+                    <div className="p-4 sm:p-5"><div className="text-[10px] font-semibold uppercase tracking-[.1em] text-[#8b9295] mb-1.5">Agent question</div><p className="text-sm leading-relaxed font-medium text-[#252b2e]">{selected.asker}</p>
+                      <form onSubmit={handleReplySubmit} className="mt-4"><label className="block text-[11px] font-semibold text-[#42494d] mb-2">Your clarification</label><div className="flex flex-col sm:flex-row gap-2"><input value={reply} onChange={(e) => setReply(e.target.value)} placeholder="Enter your answer…" className="h-11 w-full sm:min-w-0 sm:flex-1 rounded-xl border border-[#dfe3e5] bg-[#f7f8f8] px-3.5 text-xs text-[#252b2e] placeholder:text-[#988a83] focus:outline-none focus:border-[#171a1c] focus:bg-white" /><button type="submit" disabled={!reply.trim()} className="inline-flex h-11 items-center justify-center gap-2 rounded-xl bg-[#171a1c] px-4 text-xs font-semibold text-white border-0 cursor-pointer hover:bg-[#303438] disabled:bg-[#171a1c] disabled:opacity-100 disabled:cursor-not-allowed"><Send size={13} /> Send answer</button></div><p className="mt-2 text-[10px] text-[#8b9295]">Your question and answer stay in this ticket’s history.</p></form>
                     </div>
                   </section>
                 )}

@@ -26,6 +26,7 @@ class Ticket(Base):
     repository: Mapped["Repository"] = relationship(back_populates="tickets")
     runs: Mapped[list["Run"]] = relationship(back_populates="ticket", cascade="all, delete-orphan")
     pull_request: Mapped["PullRequest"] = relationship(back_populates="ticket", uselist=False)
+    messages: Mapped[list["TicketMessage"]] = relationship(back_populates="ticket", cascade="all, delete-orphan", order_by="TicketMessage.id")
 
 
 class Run(Base):
@@ -47,6 +48,17 @@ class Run(Base):
     finished_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
     ticket: Mapped[Ticket] = relationship(back_populates="runs")
     steps: Mapped[list["Step"]] = relationship(back_populates="run", cascade="all, delete-orphan", order_by="Step.id")
+
+
+class TicketMessage(Base):
+    __tablename__ = "ticket_messages"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    ticket_id: Mapped[int] = mapped_column(ForeignKey("tickets.id", ondelete="CASCADE"), index=True)
+    run_id: Mapped[int | None] = mapped_column(ForeignKey("runs.id", ondelete="SET NULL"), nullable=True, index=True)
+    role: Mapped[str] = mapped_column(String(16))
+    content: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+    ticket: Mapped[Ticket] = relationship(back_populates="messages")
 
 
 class Repository(Base):

@@ -26,7 +26,7 @@ from .config import (COOKIE_SAMESITE, COOKIE_SECURE, FRONTEND_URL, GITHUB_CALLBA
                      AUTH_RATE_LIMIT_PER_MINUTE)
 from .db import Base, SessionLocal, engine
 from .models import (GithubInstallation, GithubSetupPreference, OAuthState, PullRequest,
-                     QueueJob, Repository, Run, Step, Ticket, User, UserPreferences,
+                     QueueJob, Repository, Run, Step, Ticket, TicketMessage, User, UserPreferences,
                      UserSession, now_utc)
 from .schemas import (LoginCreate, PasswordChange, ProfileUpdate, ReplyCreate,
                       RepositoryAdd, RepositoryUpdate, SignupCreate, TicketCreate,
@@ -283,13 +283,20 @@ def ticket_json(ticket: Ticket):
     steps = [{"label": s.tool, "detail": s.action, "duration": f"{s.duration_ms / 1000:.1f}s" if s.duration_ms else "—", "status": s.status} for s in run.steps] if run else []
     try: files = json.loads(run.files_changed) if run else []
     except Exception: files = []
+    messages = [{"role": message.role, "content": message.content, "createdAt": message.created_at.isoformat() if message.created_at else None}
+                for message in ticket.messages]
+    if not messages:
+        if ticket.answer:
+            messages.append({"role": "user", "content": ticket.answer, "createdAt": None})
+        if ticket.question:
+            messages.append({"role": "agent", "content": ticket.question, "createdAt": None})
     return {"id": ticket.code, "title": ticket.title, "repo": ticket.repository.name if ticket.repository else "Repository unavailable",
             "repoId": ticket.repository_id, "repoUrl": ticket.repository.github_url if ticket.repository else None,
             "status": ticket.status, "time": elapsed_label(ticket.created_at), "group": "Today", "description": ticket.description,
             "branch": ticket.branch or f"fixwell/{ticket.code.lower()}", "files": files, "tests": run.tests_result if run else "Not run",
             "buildStatus": run.build_result if run else "Not run", "tokens": f"{run.tokens:,}" if run else "0",
             "cost": f"${float(run.cost_usd or 0):.4f}" if run else "$0.0000", "asker": ticket.question, "prUrl": pr.url if pr else None,
-            "steps": steps, "runId": run.id if run else None, "error": run.error if run else None}
+            "steps": steps, "runId": run.id if run else None, "error": run.error if run else None, "messages": messages}
 
 
 def owned_ticket(db: Session, user: User, code: str):
@@ -952,4 +959,8 @@ def run_ticket(code: str, user: User = Depends(require_user), db: Session = Depe
 def reply_to_ticket(code: str, payload: ReplyCreate, user: User = Depends(require_user), db: Session = Depends(get_db)):
     ticket = owned_ticket(db, user, code)
     if ticket.status != "Needs input": raise HTTPException(status_code=409, detail="Ticket is not waiting for an answer.")
-    ticket.answer = payload.answer.strip(); ticket.question = None; enqueue(db, ticket); return {"queued": True, "ticket": ticket_json(ticket)}
+    latest_run = db.scalar(select(Run).where(Run.ticket_id == ticket.id).order_by(Run.id.desc()).limit(1))
+    ticket.answer = payload.answer.strip(); ticket.question = None
+    db.add(TicketMessage(ticket_id=ticket.id, run_id=latest_run.id if latest_run else None, role="user", content=payload.answer.strip()))
+    enqueue(db, ticket)
+    return {"queued": True, "ticket": ticket_json(ticket)}
